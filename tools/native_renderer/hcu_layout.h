@@ -1,0 +1,48 @@
+#pragma once
+#include "rayman/vk_renderer.h"
+namespace hcu::native_layout {
+uint32_t Location(uint8_t usage,uint8_t index) {
+  switch(usage) {
+    case 0:return index==0?0:index==1?15:UINT32_MAX;
+    case 1:return index==0?14:UINT32_MAX;
+    case 2:return index==0?15:UINT32_MAX;
+    case 3:return index==0?5:UINT32_MAX;
+    case 5:return index<4?8+index:index<11?12+index:UINT32_MAX;
+    case 6:return index==0?6:UINT32_MAX;
+    case 7:return index==0?7:UINT32_MAX;
+    case 10:return index==0?12:index==1?13:UINT32_MAX;
+    default:return UINT32_MAX;
+  }
+}
+native::Renderer::Layout Layout(const native::DrawCall& d,uint32_t stride) {
+  native::Renderer::Layout out{stride,{},{}};
+  if(!d.declaration || d.declarationSize<52) return out;
+  uint32_t count=xenos::BE32(d.declaration+24);
+  if(count>64 || 52+count*12>d.declarationSize) return out;
+  for(uint32_t i=0;i<count;++i) {
+    const uint8_t* e=d.declaration+52+i*12;
+    uint32_t stream=e[0]*256+e[1],offset=e[2]*256+e[3],type=xenos::BE32(e+4);
+    if(stream || offset>=stride) continue;
+    uint32_t loc=Location(e[9],e[10]);
+    if(loc==UINT32_MAX) continue;
+    VkFormat format=VK_FORMAT_UNDEFINED;
+    switch(type&63) {
+      case 36:format=VK_FORMAT_R32_SFLOAT;break;
+      case 37:format=VK_FORMAT_R32G32_SFLOAT;break;
+      case 57:format=VK_FORMAT_R32G32B32_SFLOAT;break;
+      case 38:format=VK_FORMAT_R32G32B32A32_SFLOAT;break;
+      case 6:
+        if(((type>>10)&7)==2 && ((type>>13)&7)==1 && ((type>>16)&7)==0) format=VK_FORMAT_B8G8R8A8_UNORM;
+        else if((type&0x300)==0) format=VK_FORMAT_R8G8B8A8_UNORM;
+        // Xenos integer fetches feed float registers. UINT mismatches the
+        // translated float4 input: bone indices 1/2 become tiny float bits,
+        // truncate to zero, and freeze articulated parts on palette entry 0.
+        else if((type&0x300)==0x200) format=VK_FORMAT_R8G8B8A8_USCALED;
+        break;
+    }
+    if(format!=VK_FORMAT_UNDEFINED) out.attributes.push_back({loc,0,format,offset});
+  }
+  return out;
+}
+}
+

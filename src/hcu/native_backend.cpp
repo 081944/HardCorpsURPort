@@ -1,0 +1,120 @@
+#include "native_backend.h"
+#include "hcu_paths.h"
+#include "tools/native_renderer/hcu_layout.h"
+#include <rex/logging.h>
+#include <rex/memory.h>
+#include <SDL3/SDL.h>
+#include <android/native_window.h>
+#include <array>
+#include <atomic>
+#include <fstream>
+#include <memory>
+
+REXCVAR_DEFINE_BOOL(hcu_native_renderer, true, "HCU", "Render intercepted D3D calls directly with native Vulkan");
+
+namespace hcu::native_backend {
+namespace {
+std::unique_ptr<native::Renderer> renderer;
+SDL_Window* window=nullptr;
+bool frameOpen=false;
+std::atomic<double> gpuMs{-1};
+uint32_t U32(const uint8_t* p,size_t offset) {uint32_t v;std::memcpy(&v,p+offset,4);return v;}
+uint64_t U64(const uint8_t* p,size_t offset) {uint64_t v;std::memcpy(&v,p+offset,8);return v;}
+VkSurfaceKHR MakeSurface(VkInstance instance) {
+  auto* nativeWindow=static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+      SDL_GetWindowProperties(window),SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,nullptr));
+  if(!nativeWindow) return VK_NULL_HANDLE;
+  VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+  info.window=nativeWindow;
+  VkSurfaceKHR surface=VK_NULL_HANDLE;
+  vkCreateAndroidSurfaceKHR(instance,&info,nullptr,&surface);
+  return surface;
+}
+}
+bool Enabled() {return REXCVAR_GET(hcu_native_renderer);}
+void Initialize(rex::memory::Memory* memory) {
+  if(!Enabled() || renderer) return;
+  int count=0;
+  auto** windows=SDL_GetWindows(&count);
+  window=count?windows[0]:nullptr;
+  SDL_free(windows);
+  if(!window) {REXLOG_ERROR("HCU native Vulkan: no SDL window");return;}
+  int width=1280,height=720;
+  SDL_GetWindowSizeInPixels(window,&width,&height);
+  auto candidate=std::make_unique<native::Renderer>();
+  candidate->log=[](const char* message){REXLOG_INFO("HCU native Vulkan: {}",message);};
+  if(!candidate->Init(nullptr,{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME},MakeSurface,width,height)) {
+    REXLOG_ERROR("HCU native Vulkan initialization failed: {}",candidate->error());return;
+  }
+  candidate->SetLayoutSource(hcu::native_layout::Layout);
+  candidate->SetShaderSource([](uint64_t hash,bool vertex) {
+    char name[64];std::snprintf(name,sizeof(name),"%016llX_%s.spv",(unsigned long long)hash,vertex?"vs":"ps");
+    std::ifstream file(hcu::android::kRoot/"cache/native_renderer/spirv"/name,std::ios::binary|std::ios::ate);
+    if(!file) {REXLOG_ERROR("HCU native Vulkan missing shader {}",name);return std::vector<uint32_t>{};}
+    auto size=file.tellg();std::vector<uint32_t> code(size_t(size)/4);
+    file.seekg(0);file.read(reinterpret_cast<char*>(code.data()),code.size()*4);return code;
+  });
+  candidate->SetMemory([memory](uint32_t pa,uint32_t size)->const uint8_t* {
+    return uint64_t(pa)+size<=0x20000000ull?memory->physical_membase()+pa:nullptr;
+  });
+  renderer=std::move(candidate);
+  REXLOG_INFO("HCU native Vulkan LIVE ready {}x{}; Xenos drawing disabled",width,height);
+}
+void Submit(const uint8_t* d,uint32_t size) {
+  if(!renderer || size<140) return;
+  const uint32_t entry=U32(d,8),stateSize=U32(d,136),declSize=U32(d,132);
+  if(stateSize!=native::kStateEnd-native::kStateBegin || 140ull+stateSize+declSize>size) return;
+  if(!frameOpen) {renderer->BeginFrame();frameOpen=true;}
+  const uint8_t* state=d+140;
+  if(entry<4) {
+    native::DrawCall call{state,entry,U32(d,20),U32(d,24),U32(d,28),U32(d,32),U64(d,100),U64(d,108),U32(d,120),U32(d,124)};
+    if(entry==2) {call.entry=1;call.startIndex=call.baseVertex;call.baseVertex=0;}
+    else if(entry==3) {call.entry=0;call.startIndex=0;}
+    call.declaration=d+140+stateSize;call.declarationSize=declSize;
+    uint64_t signature=0xcbf29ce484222325ull;
+    for(uint32_t k=52;k<declSize;++k) if((k-52)%12!=11) signature=(signature^call.declaration[k])*0x100000001b3ull;
+    call.layoutHash=signature;
+    renderer->Draw(call);return;
+  }
+  std::array<const uint8_t*,6> pointers{};std::array<uint32_t,6> lengths{};
+  size_t q=140+stateSize+declSize;
+  for(uint32_t k=0;k<6;++k) {
+    if(q+4>size) return;
+    lengths[k]=U32(d,q);q+=4;if(q+lengths[k]>size) return;
+    pointers[k]=lengths[k]?d+q:nullptr;q+=lengths[k];
+  }
+  if(entry==4 && (U32(d,20)&63)) {
+    uint32_t argb=0;
+    if(lengths[1]>=16) {
+      uint32_t channels[4];for(uint32_t k=0;k<4;++k) {
+        auto bits=xenos::BE32(pointers[1]+k*4);float value;std::memcpy(&value,&bits,4);
+        channels[k]=uint32_t(std::clamp(value,0.f,1.f)*255+.5f);
+      }
+      argb=channels[3]<<24|channels[0]<<16|channels[1]<<8|channels[2];
+    }
+    double depth;std::memcpy(&depth,d+84,8);
+    const auto flags=U32(d,20);
+    renderer->Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,32));
+  } else if(entry==5 && lengths[1]>=52) {
+    int32_t rect[4];for(uint32_t k=0;k<4;++k) rect[k]=lengths[0]>=16?int32_t(xenos::BE32(pointers[0]+k*4)):0;
+    renderer->Resolve(state,lengths[0]>=16?rect:nullptr,pointers[1]+28,(U32(d,20)&4)!=0);
+    auto destination=xenos::DecodeFetch(pointers[1]+28);
+    if(destination.width==1280 && destination.height==720 && destination.format==6)
+      renderer->SetPresentTarget(native::Renderer::TargetOf(state));
+  }
+}
+void Present() {
+  if(!renderer || !frameOpen) return;
+  if(renderer->stale()) renderer->Recreate(MakeSurface);
+  renderer->EndFrame(nullptr);frameOpen=false;
+  gpuMs.store(renderer->GpuMs(),std::memory_order_relaxed);
+  static uint32_t frames=0;
+  if(++frames%120==0) {
+    const auto& s=renderer->stats();
+    REXLOG_INFO("HCU native LIVE frame={} draws={} skipped={} GPU={:.2f}ms record={:.2f}ms wait={:.2f}ms textures={} pipelines={}",frames,s.draws,s.skipped,renderer->GpuMs(),s.recordMs,s.waitMs,s.textures,s.pipelines);
+    for(const auto& [reason,n]:renderer->TakeSkipReasons()) REXLOG_WARN("HCU native skip {}: {}",n,reason);
+    renderer->TakeNotes();
+  }
+}
+double GpuMs() {return gpuMs.load(std::memory_order_relaxed);}
+}

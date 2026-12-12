@@ -1,0 +1,23 @@
+# 游戏数据 / 构建产物（不入库）
+/roms
+/assets/
+/out/
+/build/
+/android/app/build/
+/android/build/
+/android/app/.cxx/
+/android/.gradle/
+/android/local.properties
+/android/app/src/main/jniLibs/**/*.so
+/android/app/src/main/assets/turnip-*/*.so
+/third_party/rexglue-android-arm64/
+/third_party/rexglue-0.10-cli/
+/third_party/rexglue-sdk-src/
+/third_party/libadrenotools/
+/third_party/hcu-upstream/
+/generated/
+*.apk
+*.keystore
+*.jks
+__pycache__/
+*.pyc

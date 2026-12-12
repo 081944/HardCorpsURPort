@@ -1,0 +1,13 @@
+# /sdcard/Games/HardCorpsUprising/hcu.toml
+license_mask = 1
+gpu_plugin = "xenos"
+mnk_mode = false
+hid_mappings_file = ""
+video_mode_width = 853
+video_mode_height = 480
+vsync = true
+resolution_scale = 1
+log_level = "info"
+async_shader_compilation = false
+native_2x_msaa = false
+vulkan_dynamic_rendering = false

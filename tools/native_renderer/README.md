@@ -1,0 +1,26 @@
+# HCU native Vulkan renderer
+
+`rayman/` comes from XDanfr/RaymanOriginsRecomp commit
+`c1bf7b90e95d476e63aa4a0b077905ff6dbde9bd` (`COPYING`, GPL-3.0).
+HCU changes are applied locally; reference workspaces remain unchanged.
+The Android game defaults to this renderer through `src/hcu/native_backend.cpp`.
+The GPU plugin's `null` backend retains ring/fence/event/interrupt processing;
+Draw/Clear/Resolve/Present are rendered directly with Vulkan. Set
+`hcu_native_renderer = false` in the Games configuration to use Xenos.
+
+Shader translation uses the local Renut XenosRecomp fork and DXC via
+`tools/build-native-shaders.ps1 -AllContainers`; the original translator is
+retained only as an experimental host tool. `thirdparty/volk` is copied from
+the same Rayman reference and retains its embedded MIT license.
+Shaders and captures are private game data and belong under `build/` on host
+and `Games/HardCorpsUprising/` on device.
+
+Deploy SPIR-V files directly into `cache/native_renderer/spirv/` under that
+Games directory. Avoid pushing the directory into itself with ADB, which
+creates an extra nested `spirv` directory. Newly registered shader containers
+are written to `cache/native_renderer/containers/` for translation on the host.
+
+The performance panel uses timestamps spanning native uploads and game
+rendering. Results are read after the existing two-frame resource fence;
+query reads add no extra GPU wait. CPU measures the guest main thread's CPU
+clock and the full-frame value measures successive game swaps.

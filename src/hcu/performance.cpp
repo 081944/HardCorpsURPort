@@ -1,0 +1,106 @@
+#include <rex/hook.h>
+#include <rex/logging.h>
+#include <chrono>
+#include <sys/resource.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <cstdio>
+#include <mutex>
+#include "performance.h"
+#include "guest_memory.h"
+#include "d3d_capture.h"
+#include "native_backend.h"
+
+namespace hcu::performance {
+namespace {
+using Clock=std::chrono::steady_clock;
+std::mutex statsMutex;
+double fps=0, frameMs=0, cpuMs=-1;
+Clock::time_point lastSample{};
+double ThreadCpuMs() {
+  timespec t{};
+  if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)) return -1;
+  return double(t.tv_sec)*1000+double(t.tv_nsec)/1e6;
+}
+}
+void FrameSubmitted() {
+  // The guest game thread reaches this once per swap. Its CPU clock excludes
+  // fence waits and scheduling gaps; it is not the sum over worker threads.
+  static thread_local auto previousWall=Clock::now();
+  static thread_local double previousCpu=ThreadCpuMs();
+  static thread_local double elapsed=0,cpu=0;
+  static thread_local uint32_t count=0;
+  static thread_local bool initialized=false;
+  const auto now=Clock::now();
+  double currentCpu=ThreadCpuMs();
+  if(!initialized) {previousWall=now;previousCpu=currentCpu;initialized=true;return;}
+  elapsed+=std::chrono::duration<double,std::milli>(now-previousWall).count();
+  if(currentCpu>=0 && previousCpu>=0) cpu+=currentCpu-previousCpu;
+  previousWall=now;previousCpu=currentCpu;
+  ++count;
+  if(elapsed<500) return;
+  std::lock_guard lock(statsMutex);
+  frameMs=elapsed/count;fps=1000/frameMs;cpuMs=currentCpu>=0?cpu/count:-1;lastSample=now;
+  elapsed=cpu=0;count=0;
+}
+std::string PanelText() {
+  using ReadGpu=bool(*)(double*,uint64_t*);
+  static ReadGpu readGpu=nullptr;
+  if(!readGpu) {
+    if(auto handle=dlopen("librexgpu-xenosrd.so",RTLD_NOW|RTLD_NOLOAD)) {
+      readGpu=reinterpret_cast<ReadGpu>(dlsym(handle,"HcuReadGpuTiming"));
+      dlclose(handle);
+    }
+  }
+  static double previousNs=0,gpuMs=-1;
+  static uint64_t previousFrames=0;
+  static auto lastGpu=Clock::time_point{};
+  const auto now=Clock::now();
+  double ns=0;uint64_t frames=0;
+  if(readGpu && readGpu(&ns,&frames) && frames>previousFrames) {
+    gpuMs=(ns-previousNs)/(frames-previousFrames)/1e6;
+    previousNs=ns;previousFrames=frames;lastGpu=now;
+  }
+  if(now-lastGpu>std::chrono::seconds(2)) gpuMs=-1;
+  if(hcu::native_backend::Enabled()) gpuMs=hcu::native_backend::GpuMs();
+  char gpu[48],cpu[48],panel[320];
+  if(gpuMs>=0) std::snprintf(gpu,sizeof(gpu),"%.2f ms",gpuMs);
+  else std::snprintf(gpu,sizeof(gpu),"未采集");
+  std::lock_guard lock(statsMutex);
+  bool active=fps>0 && now-lastSample<std::chrono::seconds(2);
+  if(active && cpuMs>=0) std::snprintf(cpu,sizeof(cpu),"%.2f ms",cpuMs);
+  else std::snprintf(cpu,sizeof(cpu),"未采集");
+  std::snprintf(panel,sizeof(panel),"FPS    %.1f\nGPU    %s\nCPU    %s\n整帧    %.2f ms\nGPU 游戏渲染 · CPU 主线程",active?fps:0,gpu,cpu,active?frameMs:0);
+  return panel;
+}
+}
+
+// Count only calls that actually enter VdSwap (the game's stopped-device path skips it).
+// This counter measures game submissions, independently of host UI repaints.
+REX_EXTERN(__imp__sub_825520F8);
+REX_HOOK_RAW(sub_825520F8) {
+  const bool swaps = hcu::LoadBE32(base, ctx.r3.u32 + 21748) == 0;
+  if (swaps) hcu::d3d::CaptureFrameBoundary();
+  __imp__sub_825520F8(ctx, base);
+  if (!swaps) return;
+  hcu::performance::FrameSubmitted();
+  using Clock = std::chrono::steady_clock;
+  static auto started = Clock::now();
+  static uint64_t frames = 0;
+  static double previous_cpu = 0;
+  static bool ready = false;
+  ++frames;
+  const auto now = Clock::now();
+  const double seconds = std::chrono::duration<double>(now - started).count();
+  if (seconds < 5.0) return;
+  rusage usage{};
+  getrusage(RUSAGE_SELF, &usage);
+  const double cpu = usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6 +
+                     usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6;
+  if (ready) REXLOG_INFO("HCU performance: guest_fps={:.2f}, process_cpu={:.1f}%", frames / seconds,
+                         100.0 * (cpu - previous_cpu) / seconds);
+  previous_cpu = cpu;
+  ready = true;
+  frames = 0;
+  started = now;
+}

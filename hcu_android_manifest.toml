@@ -1,0 +1,9 @@
+[project]
+name = "hcu"
+sdk_version = "0.10.0"
+game_root = "roms/extracted"
+
+[entrypoint]
+file_path = "roms/extracted/default.xex"
+out_directory_path = "generated/android"
+includes = ["config/overrides.toml", "config/discovered-functions.toml"]

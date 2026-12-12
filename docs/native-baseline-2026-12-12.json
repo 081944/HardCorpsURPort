@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-12",
+  "renderer": "D3D interception -> native Vulkan; protocol-only null GPU",
+  "status": "installed; known rendering issues; USCALED animation fix pending verification",
+  "apkSha256": "D34737DE5A06878428C6D07181CAF2FEA588B92DFAD8231A70E272EA078788CE",
+  "gpuSha256": "29F8F4177BC659F83AA020E0F22F4B2635F73409978FA741BECD4DA2F5655C15",
+  "runtimeSha256": "E3ABEB3F4EA52269FEE1B91ABE86DEFF7233D127EFDAB6925C0D11D56E72C238",
+  "device": "c53b4da",
+  "gameDataRoot": "/sdcard/Games/HardCorpsUprising",
+  "issues": "docs/rendering-issues.md"
+}
