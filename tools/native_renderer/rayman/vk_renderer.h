@@ -68,6 +68,7 @@ class Renderer {
     uint32_t firstVertex, vertexCount;  // non-indexed draws
     uint64_t target;                    // render target (TargetOf)
     float viewport[4];                  // x, y, width, height in the target's pixels
+    uint32_t stencilFront, stencilBack;  // reference, compare mask, write mask
   };
   using ShaderSource = std::function<std::vector<uint32_t>(uint64_t hash, bool vertex)>;
   using SurfaceFactory = std::function<VkSurfaceKHR(VkInstance)>;
@@ -401,6 +402,8 @@ class Renderer {
     uint32_t blend = xenos::BE32(d.state + (0x2934 - kStateBegin) + 4);  // RB_BLENDCONTROL0
     uint32_t colorMask=xenos::BE32(d.state+(0x28DC-kStateBegin))&15;
     uint32_t depthControl=xenos::BE32(d.state+(0x2934-kStateBegin));
+    r.stencilFront = xenos::BE32(d.state + (0x2900 - kStateBegin));
+    r.stencilBack = (depthControl & 0x80) ? xenos::BE32(d.state + (0x28FC - kStateBegin)) : r.stencilFront;
     r.pipeline = Pipeline(d.vs, d.ps, vsm, psm, *layout, blend, colorMask, depthControl);
     if (!r.pipeline) { ++stats_.skipped; return; }
     r.target = TargetOf(d.state);
@@ -627,6 +630,13 @@ class Renderer {
       if (viewport.width <= 0 || viewport.height <= 0) continue;
       vkCmdSetViewport(cmd_, 0, 1, &viewport);
       vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+      auto stencilMasks = [&](VkStencilFaceFlags face, uint32_t value) {
+        vkCmdSetStencilReference(cmd_, face, value & 255);
+        vkCmdSetStencilCompareMask(cmd_, face, (value >> 8) & 255);
+        vkCmdSetStencilWriteMask(cmd_, face, (value >> 16) & 255);
+      };
+      stencilMasks(VK_STENCIL_FACE_FRONT_BIT, r.stencilFront);
+      stencilMasks(VK_STENCIL_FACE_BACK_BIT, r.stencilBack);
       uint32_t offsets[3] = {r.vsConst, r.psConst, r.shared};
       vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, kConstantSet, 1,
                               &sets_[kConstantSet], 3, offsets);
@@ -1635,6 +1645,19 @@ class Renderer {
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable=(depthControl&2)!=0;depth.depthWriteEnable=(depthControl&4)!=0;
     depth.depthCompareOp=VkCompareOp((depthControl>>4)&7);
+    // Xenos compare and stencil-op values match Vulkan. UI mask draws may
+    // intentionally fail the comparison and update only stencil, not color.
+    depth.stencilTestEnable = (depthControl & 1) != 0;
+    auto stencilOps = [](uint32_t bits) {
+      VkStencilOpState state{};
+      state.compareOp = VkCompareOp(bits & 7);
+      state.failOp = VkStencilOp((bits >> 3) & 7);
+      state.passOp = VkStencilOp((bits >> 6) & 7);
+      state.depthFailOp = VkStencilOp((bits >> 9) & 7);
+      return state;
+    };
+    depth.front = stencilOps(depthControl >> 8);
+    depth.back = (depthControl & 0x80) ? stencilOps(depthControl >> 20) : depth.front;
     VkPipelineColorBlendAttachmentState cb{};
     uint32_t cs = blend & 31, cop = (blend >> 5) & 7, cd = (blend >> 8) & 31;
     uint32_t as = (blend >> 16) & 31, aop = (blend >> 21) & 7, ad = (blend >> 24) & 31;
@@ -1649,9 +1672,11 @@ class Renderer {
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbs.attachmentCount = 1;
     cbs.pAttachments = &cb;
-    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                           VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                           VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    ds.dynamicStateCount = 2;
+    ds.dynamicStateCount = uint32_t(sizeof(dyn) / sizeof(dyn[0]));
     ds.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gp.stageCount = 2;

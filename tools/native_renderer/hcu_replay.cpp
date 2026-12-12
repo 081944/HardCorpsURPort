@@ -82,7 +82,7 @@ int main(int argc,char** argv) {
               argb=channels[3]<<24|channels[0]<<16|channels[1]<<8|channels[2];
             }
             const auto flags=U32(d,20);double depth;std::memcpy(&depth,d.data()+84,8);
-            renderer.Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,32));
+            renderer.Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,36));
           }
           if(U32(d,20)&~63u) ++unsupportedClears;
         } else if(tag=="RSLV") {

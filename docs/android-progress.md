@@ -6,9 +6,9 @@
 
 当前安装版默认 `hcu_native_renderer = true`，D3D 调用进入原生 renderer，`null` GPU 插件仅处理同步协议。已经在真机运行标题、菜单、选角、首关和移动/射击，保留 FPS / GPU / CPU 主线程 / 整帧面板。原生 GPU 时间戳已接通。
 
-当前存在 UI 透明度、UI 颜色、过场旋翼动画等显示问题，按用户要求先建立 Git 基线，再按 [问题清单](rendering-issues.md) 逐项修复。骨骼输入的 USCALED 改动已包含在安装版，但旋翼动画尚未连续验证。下文较早的 Xenos 测试记录保留为历史，不代表当前默认绘制路径。
+UI 模板遮罩修复已安装，用户确认当前主菜单看起来正常。当前处理过场直升机旋翼与舱门不动，按 [问题清单](rendering-issues.md) 逐项修复。骨骼输入的 USCALED 改动已包含在安装版，但用户确认动画问题仍存在。下文较早的 Xenos 测试记录保留为历史，不代表当前默认绘制路径。
 
-本次基线 APK SHA-256：`D34737DE5A06878428C6D07181CAF2FEA588B92DFAD8231A70E272EA078788CE`。GPU 插件 SHA-256：`29F8F4177BC659F83AA020E0F22F4B2635F73409978FA741BECD4DA2F5655C15`。运行时仍为原参考预编译 SDK。
+当前 UI 修复 APK SHA-256：`D085BB2A2248040FE1BB603F7CB65CB27DD9A847F612CF98276848065F918AB2`。原基线 APK SHA-256：`D34737DE5A06878428C6D07181CAF2FEA588B92DFAD8231A70E272EA078788CE`。GPU 插件 SHA-256：`29F8F4177BC659F83AA020E0F22F4B2635F73409978FA741BECD4DA2F5655C15`。运行时仍为原参考预编译 SDK。
 
 ## 已完成
 

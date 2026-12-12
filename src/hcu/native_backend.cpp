@@ -94,7 +94,8 @@ void Submit(const uint8_t* d,uint32_t size) {
     }
     double depth;std::memcpy(&depth,d+84,8);
     const auto flags=U32(d,20);
-    renderer->Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,32));
+    // f1 occupies the r7 argument slot; the stencil value follows in r8.
+    renderer->Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,36));
   } else if(entry==5 && lengths[1]>=52) {
     int32_t rect[4];for(uint32_t k=0;k<4;++k) rect[k]=lengths[0]>=16?int32_t(xenos::BE32(pointers[0]+k*4)):0;
     renderer->Resolve(state,lengths[0]>=16?rect:nullptr,pointers[1]+28,(U32(d,20)&4)!=0);
