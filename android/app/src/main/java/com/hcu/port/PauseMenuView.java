@@ -44,6 +44,9 @@ final class PauseMenuView extends FrameLayout {
     private final Listener listener;
     private final List<View> rows = new ArrayList<>();
     private final List<Runnable> activations = new ArrayList<>();
+    private static native int nativePlaytestOptions();
+    private static native void nativeSetPlaytestOption(int flag, boolean enabled);
+    private static final int INVINCIBLE = 1, INFINITE_STOCK = 2, HIGH_JUMP = 4;
     private static native void nativeSetPowerSaving(boolean enabled);
     private static final String POWER_SAVING = "render_power_saving";
     private static native void nativeSetSpriteSmoothing(boolean enabled);
@@ -109,6 +112,7 @@ final class PauseMenuView extends FrameLayout {
                 listener::onAbxySwapChanged);
         addToggle(panel, "第二屏状态面板", "在拓展屏显示帧率曲线与运行状态", secondScreen,
                 listener::onSecondScreenChanged);
+        addPlaytestOptions(panel);
         addAction(panel, "继续游戏", listener::onResumeGame);
         quitLabel = addAction(panel, "退出游戏", this::requestQuit);
 
@@ -177,13 +181,52 @@ final class PauseMenuView extends FrameLayout {
 
     private void select(int delta, boolean fromKey) {
         int count = rows.size();
-        if (fromKey) selected = Math.floorMod(selected + delta, count);
+        if (fromKey) {
+            do {
+                selected = Math.floorMod(selected + delta, count);
+            } while (rows.get(selected).getVisibility() == GONE);
+        }
         for (int i = 0; i < count; ++i) {
             View row = rows.get(i);
             boolean chosen = i == selected;
             row.setBackground(rowBackground(chosen));
             if (chosen && fromKey) row.requestFocus();
         }
+    }
+
+    // Keep the normal menu compact. The header is always selectable and
+    // shows the number of active cheats even when the group is collapsed.
+    private void addPlaytestOptions(LinearLayout panel) {
+        LinearLayout group = createRow(panel, "金手指", "通关测试用，重启游戏后关闭");
+        TextView status = new TextView(getContext());
+        status.setTextColor(ACCENT);
+        status.setTextSize(14);
+        group.addView(status);
+        List<View> children = new ArrayList<>();
+        Runnable refresh = () -> {
+            int count = Integer.bitCount(nativePlaytestOptions());
+            boolean expanded = children.get(0).getVisibility() == VISIBLE;
+            status.setText((count == 0 ? "全关" : count + " 项已开启") + (expanded ? "  ▴" : "  ▾"));
+        };
+        register(group, () -> {
+            int next = children.get(0).getVisibility() == VISIBLE ? GONE : VISIBLE;
+            for (View row : children) row.setVisibility(next);
+            refresh.run();
+        });
+        int first = rows.size();
+        addPlaytestToggle(panel, "无敌", "免受普通攻击和扣血，仍可能掉坑或剧情死亡", INVINCIBLE, refresh);
+        addPlaytestToggle(panel, "无限残机", "重生不扣剩余命数，建议在还有残机时开启", INFINITE_STOCK, refresh);
+        addPlaytestToggle(panel, "高跳", "跳跃高度约为原来的两倍", HIGH_JUMP, refresh);
+        children.addAll(rows.subList(first, rows.size()));
+        for (View row : children) row.setVisibility(GONE);
+        refresh.run();
+    }
+
+    private void addPlaytestToggle(LinearLayout panel, String label, String detail, int flag, Runnable refresh) {
+        addToggle(panel, label, detail, (nativePlaytestOptions() & flag) != 0, enabled -> {
+            nativeSetPlaytestOption(flag, enabled);
+            refresh.run();
+        });
     }
 
     private void addToggle(LinearLayout panel, String label, String detail, boolean checked,
