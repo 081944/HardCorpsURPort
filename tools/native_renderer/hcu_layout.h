@@ -42,6 +42,16 @@ native::Renderer::Layout Layout(const native::DrawCall& d,uint32_t stride) {
     }
     if(format!=VK_FORMAT_UNDEFINED) out.attributes.push_back({loc,0,format,offset});
   }
+  // This VS forwards NORMAL0 only to TEXCOORD6, which this PS overwrites
+  // before use. Alias POSITION0 to satisfy Vulkan without expanding the mesh.
+  if(d.vs==0x58346269C747F574ull && d.ps==0xEC649FEBB75FBC8Eull &&
+     stride==24 && count==3 && out.attributes.size()==3) {
+    const auto& a=out.attributes;
+    if(a[0].location==0 && a[0].format==VK_FORMAT_R32G32B32_SFLOAT && a[0].offset==0 &&
+       a[1].location==12 && a[1].offset==12 && a[2].location==8 && a[2].offset==16 &&
+       a[2].format==VK_FORMAT_R32G32_SFLOAT)
+      out.attributes.push_back({5,0,VK_FORMAT_R32G32B32_SFLOAT,0});
+  }
   return out;
 }
 }

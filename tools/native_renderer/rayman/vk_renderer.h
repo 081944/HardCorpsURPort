@@ -1567,7 +1567,7 @@ class Renderer {
   const Layout* LayoutFor(uint64_t vs, uint32_t stride, std::string* missing, const DrawCall* draw = nullptr) {
     auto it = inputs_.find(vs);
     if (it == inputs_.end()) return nullptr;
-    LayoutKey key{vs, stride, draw ? draw->layoutHash : 0};
+    LayoutKey key{vs, draw ? draw->ps : 0, stride, draw ? draw->layoutHash : 0};
     auto cached = layouts_.find(key);
     if (cached != layouts_.end()) return &cached->second;
     if (layoutSource_ && draw) {
@@ -1782,17 +1782,17 @@ class Renderer {
     bool operator==(const PipelineKey& o) const { return vs == o.vs && ps == o.ps && blend == o.blend && stride == o.stride && layoutHash == o.layoutHash && colorMask==o.colorMask && depthControl==o.depthControl; }
   };
   struct LayoutKey {
-    uint64_t vs;
+    uint64_t vs, ps;
     uint32_t stride;
     uint64_t layoutHash;
-    bool operator==(const LayoutKey& o) const { return vs == o.vs && stride == o.stride && layoutHash == o.layoutHash; }
+    bool operator==(const LayoutKey& o) const { return vs == o.vs && ps == o.ps && stride == o.stride && layoutHash == o.layoutHash; }
   };
   struct KeyHash {
     static uint64_t Mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001B3ull + (h >> 29); }
     size_t operator()(const PipelineKey& k) const {
       return size_t(Mix(Mix(Mix(Mix(Mix(Mix(k.vs, k.ps), k.blend), k.stride),k.layoutHash),k.colorMask),k.depthControl));
     }
-    size_t operator()(const LayoutKey& k) const { return size_t(Mix(Mix(k.vs, k.stride),k.layoutHash)); }
+    size_t operator()(const LayoutKey& k) const { return size_t(Mix(Mix(Mix(k.vs, k.ps), k.stride),k.layoutHash)); }
   };
   std::unordered_map<PipelineKey, VkPipeline, KeyHash> pipelines_;
   std::unordered_map<LayoutKey, Layout, KeyHash> layouts_;
