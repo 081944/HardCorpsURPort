@@ -52,6 +52,21 @@ add_library(hcu SHARED hcu_main_android.cpp hcu_driver.cpp hcu_affinity.cpp rex_
 target_include_directories(hcu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${REPO_ROOT}" "${GENERATED_DIR}" "${REPO_ROOT}/src/hcu")
 target_compile_definitions(hcu PRIVATE REXGLUE_BUILD_CONFIG="$<CONFIG>")
 target_compile_definitions(hcu PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+
+# Build only the local sprite filters into libhcu. Keep guest shader files intact.
+find_program(HCU_GLSLC glslc HINTS "${CMAKE_ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
+    "${CMAKE_ANDROID_NDK}/shader-tools/windows-x86_64" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+set(sprite_source "${REPO_ROOT}/tools/native_renderer/sprite_smooth.frag")
+foreach(variant CHARACTER PALETTE_UI RGBA_UI)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/sprite_${variant}.inc")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${HCU_GLSLC}" --target-env=vulkan1.1 -O -mfmt=c "-D${variant}" "${sprite_source}" -o "${header}"
+        DEPENDS "${sprite_source}" VERBATIM)
+    target_sources(hcu PRIVATE "${header}")
+endforeach()
+target_include_directories(hcu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(hcu PRIVATE HCU_SPRITE_FILTERS)
+
 target_include_directories(hcu PRIVATE "${REPO_ROOT}/tools/native_renderer/thirdparty/volk")
 target_compile_options(hcu PRIVATE -march=${HCU_ANDROID_MARCH} -mtune=cortex-x3 -O2 -g0)
 target_link_libraries(hcu PRIVATE rex::runtime adrenotools android log dl)

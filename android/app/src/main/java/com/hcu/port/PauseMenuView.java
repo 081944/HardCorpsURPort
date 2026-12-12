@@ -1,6 +1,7 @@
 package com.hcu.port;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -43,6 +44,8 @@ final class PauseMenuView extends FrameLayout {
     private final Listener listener;
     private final List<View> rows = new ArrayList<>();
     private final List<Runnable> activations = new ArrayList<>();
+    private static native void nativeSetSpriteSmoothing(boolean enabled);
+    private static final String SMOOTH_SPRITES = "smooth_sprites";
     private final RenderResolution resolution;
     private final int resolutionRow;
     private int selected;
@@ -87,6 +90,13 @@ final class PauseMenuView extends FrameLayout {
         LinearLayout sizeRow = createRow(panel, "场景分辨率", "左右切换，继续游戏后生效");
         sizeRow.addView(resolution);
         register(sizeRow, () -> resolution.step(1));
+        SharedPreferences prefs = context.getSharedPreferences("hcu", Context.MODE_PRIVATE);
+        boolean smoothing = prefs.getBoolean(SMOOTH_SPRITES, true);
+        nativeSetSpriteSmoothing(smoothing);
+        addToggle(panel, "角色与界面平滑", "柔化像素边缘，关闭可恢复原画", smoothing, enabled -> {
+            nativeSetSpriteSmoothing(enabled);
+            prefs.edit().putBoolean(SMOOTH_SPRITES, enabled).apply();
+        });
         addToggle(panel, "ABXY 布局", "开启后 A↔B、X↔Y 互换（任天堂布局）", nintendo,
                 listener::onAbxySwapChanged);
         addToggle(panel, "第二屏状态面板", "在拓展屏显示帧率曲线与运行状态", secondScreen,

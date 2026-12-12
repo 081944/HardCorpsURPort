@@ -423,7 +423,12 @@ class Renderer {
     uint32_t depthControl=xenos::BE32(d.state+(0x2934-kStateBegin));
     r.stencilFront = xenos::BE32(d.state + (0x2900 - kStateBegin));
     r.stencilBack = (depthControl & 0x80) ? xenos::BE32(d.state + (0x28FC - kStateBegin)) : r.stencilFront;
-    r.pipeline = Pipeline(d.vs, d.ps, vsm, psm, *layout, blend, colorMask, depthControl);
+    SpriteFilter filter = SpriteFilter::None;
+#ifdef HCU_SPRITE_FILTERS
+    if (smoothSprites_ && blend == 0x07060706 && colorMask == 15)
+      filter = SpriteFilterFor(d);
+#endif
+    r.pipeline = Pipeline(d.vs, d.ps, vsm, psm, *layout, blend, colorMask, depthControl, filter);
     if (!r.pipeline) { ++stats_.skipped; return; }
     r.target = TargetOf(d.state);
     GameViewport(d.state, r.viewport);
@@ -896,6 +901,8 @@ class Renderer {
     renderHeight_ = height;
     reportedSceneSize_ = false;
   }
+
+  void SetSpriteSmoothing(bool enabled) { smoothSprites_ = enabled; }
 
   uint32_t width() const { return extent_.width; }
   uint32_t height() const { return extent_.height; }
@@ -1796,9 +1803,59 @@ class Renderer {
     }
   }
 
+  enum class SpriteFilter { None, Character, PaletteUI, RgbaUI };
+#ifdef HCU_SPRITE_FILTERS
+  static SpriteFilter SpriteFilterFor(const DrawCall& d) {
+    SpriteFilter filter;
+    switch (d.ps) {
+      case 0xB7746AC51377CDD0ull: filter = SpriteFilter::Character; break;
+      case 0x3346AB2FF8366A2Aull: filter = SpriteFilter::PaletteUI; break;
+      case 0xCD5BE3A0D0162446ull: filter = SpriteFilter::RgbaUI; break;
+      default: return SpriteFilter::None;
+    }
+    // Only replace point-sampled color draws with the observed alpha > 0
+    // test. Preserve other alpha functions, masks and already filtered art.
+    const auto* state = d.state;
+    if ((xenos::BE32(state + (0x293C - kStateBegin)) & 15) != 12 ||
+        xenos::BE32(state + (0x2904 - kStateBegin)) != 0 ||
+        (xenos::BE32(state) & 3) != 2 || ((xenos::BE32(state + 12) >> 19) & 15) != 0)
+      return SpriteFilter::None;
+    auto color = xenos::DecodeFetch(state);
+    if (filter == SpriteFilter::RgbaUI) return color.format == 6 ? filter : SpriteFilter::None;
+    const auto* fetch = state + (filter == SpriteFilter::Character ? 6 : 1) * 24;
+    if (color.format != 2 || (xenos::BE32(fetch) & 3) != 2) return SpriteFilter::None;
+    auto palette = xenos::DecodeFetch(fetch);
+    return palette.width == 256 && palette.height == 1 ? filter : SpriteFilter::None;
+  }
+
+  VkShaderModule CreateSpriteModule(SpriteFilter filter) {
+    static constexpr uint32_t character[] =
+#include "sprite_CHARACTER.inc"
+    ;
+    static constexpr uint32_t paletteUI[] =
+#include "sprite_PALETTE_UI.inc"
+    ;
+    static constexpr uint32_t rgbaUI[] =
+#include "sprite_RGBA_UI.inc"
+    ;
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    auto select = [&](const auto& code) { info.pCode = code; info.codeSize = sizeof(code); };
+    switch (filter) {
+      case SpriteFilter::Character: select(character); break;
+      case SpriteFilter::PaletteUI: select(paletteUI); break;
+      case SpriteFilter::RgbaUI: select(rgbaUI); break;
+      default: return VK_NULL_HANDLE;
+    }
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return module;
+  }
+#endif
+
   VkPipeline Pipeline(uint64_t vs, uint64_t ps, VkShaderModule vsm, VkShaderModule psm, const Layout& layout,
-                      uint32_t blend, uint32_t colorMask=15, uint32_t depthControl=0) {
-    PipelineKey key{vs, ps, blend, layout.stride, layout.signature,colorMask,depthControl};
+                      uint32_t blend, uint32_t colorMask=15, uint32_t depthControl=0,
+                      SpriteFilter filter=SpriteFilter::None) {
+    PipelineKey key{vs, ps, blend, layout.stride, layout.signature, colorMask, depthControl, filter};
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1870,7 +1927,21 @@ class Renderer {
     gp.layout = pipelineLayout_;
     gp.renderPass = renderPass_;
     VkPipeline pipe = VK_NULL_HANDLE;
-    vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &gp, nullptr, &pipe);
+#ifdef HCU_SPRITE_FILTERS
+    if (filter != SpriteFilter::None) {
+      if (VkShaderModule custom = CreateSpriteModule(filter)) {
+        stages[1].module = custom;
+        VkResult result = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &gp, nullptr, &pipe);
+        vkDestroyShaderModule(device_, custom, nullptr);
+        if (result != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+      }
+      if (!pipe && log) log("Sprite smoothing unavailable, using original shader");
+    }
+#endif
+    if (!pipe) {
+      stages[1].module = psm;
+      vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &gp, nullptr, &pipe);
+    }
     stats_.pipelines = uint32_t(pipelines_.size() + 1);
     ++stats_.newPipelines;
     return pipelines_[key] = pipe;
@@ -1881,6 +1952,7 @@ class Renderer {
   float aspect_ = 16.0f / 9.0f;
   float renderScale_ = 1.0f;
   uint32_t renderHeight_ = 0;
+  bool smoothSprites_ = false;
   bool reportedSceneSize_ = false;
   VkExtent2D extent_{};
   bool ready_ = false;
@@ -1957,7 +2029,11 @@ class Renderer {
     uint64_t layoutHash;
     uint32_t colorMask;
     uint32_t depthControl;
-    bool operator==(const PipelineKey& o) const { return vs == o.vs && ps == o.ps && blend == o.blend && stride == o.stride && layoutHash == o.layoutHash && colorMask==o.colorMask && depthControl==o.depthControl; }
+    SpriteFilter filter;
+    bool operator==(const PipelineKey& o) const {
+      return vs == o.vs && ps == o.ps && blend == o.blend && stride == o.stride && layoutHash == o.layoutHash &&
+             colorMask == o.colorMask && depthControl == o.depthControl && filter == o.filter;
+    }
   };
   struct LayoutKey {
     uint64_t vs, ps;
@@ -1968,7 +2044,8 @@ class Renderer {
   struct KeyHash {
     static uint64_t Mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001B3ull + (h >> 29); }
     size_t operator()(const PipelineKey& k) const {
-      return size_t(Mix(Mix(Mix(Mix(Mix(Mix(k.vs, k.ps), k.blend), k.stride),k.layoutHash),k.colorMask),k.depthControl));
+      uint64_t hash = Mix(Mix(Mix(Mix(k.vs, k.ps), k.blend), k.stride), k.layoutHash);
+      return size_t(Mix(Mix(Mix(hash, k.colorMask), k.depthControl), uint32_t(k.filter)));
     }
     size_t operator()(const LayoutKey& k) const { return size_t(Mix(Mix(Mix(k.vs, k.ps), k.stride),k.layoutHash)); }
   };
