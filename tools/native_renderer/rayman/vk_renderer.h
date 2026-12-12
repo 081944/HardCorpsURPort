@@ -365,26 +365,25 @@ class Renderer {
     // between many small draws. Indices are rebased to the copied range.
     uint32_t lo = UINT32_MAX, hi = 0;
     for (uint32_t v : tris) lo = std::min(lo, v), hi = std::max(hi, v);
-    int64_t first = vertexBias + int64_t(lo);
-    size_t begin = 0, bytes = vsize;
-    uint32_t rebase = 0;
-    bool ranged = first >= 0 && uint64_t(first) * stride < vsize;
-    if (ranged) {
-      begin = size_t(first) * stride;
-      bytes = std::min<size_t>(vsize - begin, (size_t(hi - lo) + 1) * stride);
-      rebase = lo;
+    const int64_t first = vertexBias + int64_t(lo), last = vertexBias + int64_t(hi);
+    if (first < 0 || !stride || (last + 1) * stride > vsize) {
+      Skip("vertex range " + std::to_string(first) + ".." + std::to_string(last) +
+           " exceeds stream (bytes=" + std::to_string(vsize) + ", stride=" + std::to_string(stride) +
+           ") VS " + Hex(d.vs));
+      return;
     }
+    const size_t begin = size_t(first) * stride;
+    const size_t bytes = (size_t(hi - lo) + 1) * stride;
     if (vertices_.used + bytes + 16 > vertices_.size || indices_.used + tris.size() * 4 > indices_.size ||
         constants_.used + 16384 > constants_.size) {
       Skip("per-frame buffers full");
       return;
     }
     Recorded r{};
-    r.vertexOffset = ranged ? CopyVertices(vb + begin, uint32_t(bytes), *layout)
-                            : CopyVertices(vb, vsize, *layout) + size_t(vertexBias * layout->stride);
+    r.vertexOffset = CopyVertices(vb + begin, uint32_t(bytes), *layout);
     r.indexOffset = indices_.Alloc(tris.size() * 4, 4);
     uint32_t* out = reinterpret_cast<uint32_t*>(indices_.map + r.indexOffset);
-    for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - rebase;
+    for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo;
     r.indexCount = uint32_t(tris.size());
     r.indexType = VK_INDEX_TYPE_UINT32;
     FillConstants(d, r);

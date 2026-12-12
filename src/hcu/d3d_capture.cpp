@@ -403,7 +403,9 @@ REX_HOOK_RAW(sub_82961370) {
   FlushDeferred(ctx.r3.u32);
   auto args=Args(0x82961370,3,ctx);
   __imp__sub_82961370(ctx,base);
-  if(ctx.r3.u32==0) BeginDeferred(args,Word(args.regs[7]),Word(args.stack[0]));
+  // BeginIndexedVertices returns the index pointer through r10 and the
+  // vertex pointer through the ninth argument (caller stack + 84).
+  if(ctx.r3.u32==0) BeginDeferred(args,Word(args.stack[0]),Word(args.regs[7]));
 }
 REX_EXTERN(__imp__sub_82960EA0);
 REX_HOOK_RAW(sub_82960EA0) {
