@@ -49,7 +49,20 @@ foreach ($name in ($names | Sort-Object -Unique)) {
     if ($ok) {
         $stage = if ($name.EndsWith('_vs')) { 'vs_6_0' } else { 'ps_6_0' }
         $arguments = @('-DRENUT_RECOMP','-T',$stage,'-HV','2021','-all-resources-bound','-spirv','-fspv-target-env=vulkan1.1','-fvk-use-dx-layout','-Qstrip_debug','-E','main','-Fo',"$work/spirv/$name.spv","$work/hlsl/$name.hlsl")
-        if ($stage -eq 'vs_6_0') { $arguments += '-fvk-invert-y' }
+        if ($stage -eq 'vs_6_0') {
+            $arguments += '-fvk-invert-y'
+            # Adreno 740 lacks R8G8B8A8_USCALED. Match the UINT vertex fetch
+            # in hcu_layout.h, then convert numerically for the Xenos registers.
+            $path = "$work/hlsl/$name.hlsl"
+            $source = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+            if ($source.Contains('BLENDINDICES0')) {
+                $inputDecl = 'in float4 iBlendIndices0 : BLENDINDICES0'
+                if (!$source.Contains($inputDecl)) { throw "Unexpected blend index declaration: $name" }
+                $source = $source.Replace($inputDecl, 'in uint4 hcuBoneIds : BLENDINDICES0')
+                $source = $source -replace '\biBlendIndices0\b', 'float4(hcuBoneIds)'
+                Set-Content -LiteralPath $path -Value $source -NoNewline -Encoding UTF8
+            }
+        }
         & $Dxc @arguments *> $log
         $ok = $LASTEXITCODE -eq 0
     }

@@ -27,6 +27,10 @@ container set, or use `-Reports` for a targeted test. HCU needs inline literal
 constants, including the movie YUV coefficients, not Renut's extra UBO uploads.
 Restart the game after refreshing the cache: missing modules are cached too.
 
+Rebuild and update the full shader set together with the native library for
+the UINT vertex layout. Older `BLENDINDICES0` shaders expect floats. The new
+ones read `uint4` and convert numerically before indexing the matrix palette.
+
 The performance panel uses timestamps spanning native uploads and game
 rendering. Results are read after the existing two-frame resource fence;
 query reads add no extra GPU wait. CPU measures the guest main thread's CPU

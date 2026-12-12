@@ -34,9 +34,9 @@ native::Renderer::Layout Layout(const native::DrawCall& d,uint32_t stride) {
       case 6:
         if(((type>>10)&7)==2 && ((type>>13)&7)==1 && ((type>>16)&7)==0) format=VK_FORMAT_B8G8R8A8_UNORM;
         else if((type&0x300)==0) format=VK_FORMAT_R8G8B8A8_UNORM;
-        // Xenos integer fetches feed float registers. UINT mismatches the
-        // translated float4 input: bone indices 1/2 become tiny float bits,
-        // truncate to zero, and freeze articulated parts on palette entry 0.
+        // BLENDINDICES0 is uint4 at the shader boundary (build-native-shaders).
+        // The normal 8-in-32 swap puts the low byte in X, e.g. 00000005 -> 5.
+        else if((type&0x300)==0x200 && e[9]==2) format=VK_FORMAT_R8G8B8A8_UINT;
         else if((type&0x300)==0x200) format=VK_FORMAT_R8G8B8A8_USCALED;
         break;
     }
