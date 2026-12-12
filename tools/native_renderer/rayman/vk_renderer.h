@@ -54,7 +54,6 @@ class Renderer {
     uint32_t vsConst, psConst, shared;  // offsets into the constant buffer
     size_t vertexOffset, indexOffset;
     uint32_t indexCount;
-    VkIndexType indexType;
     uint32_t firstVertex, vertexCount;  // non-indexed draws
     uint64_t target;                    // render target (TargetOf)
     float viewport[4];                  // x, y, width, height in the target's pixels
@@ -135,7 +134,7 @@ class Renderer {
     LoadFrame(0);
     if(timestampBits_) {
       VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-      qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=kFrames*2;
+      qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=kFrames*kTimingSlots;
       vkCreateQueryPool(device_,&qi,nullptr,&timingPool_);
     }
     ready_ = true;
@@ -221,12 +220,23 @@ class Renderer {
       stats_.waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       pending_[cur_] = false;
       if(timingPool_ && timingPending_[cur_]) {
-        uint64_t values[2]{};
-        if(vkGetQueryPoolResults(device_,timingPool_,cur_*2,2,sizeof(values),values,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
-          uint64_t mask=timestampBits_==64?UINT64_MAX:((uint64_t(1)<<timestampBits_)-1);
-          gpuMs_=double((values[1]-values[0])&mask)*props_.limits.timestampPeriod/1e6;
+        uint64_t values[kTimingSlots]{};
+        const uint32_t count = timingPending_[cur_];
+        if (vkGetQueryPoolResults(device_, timingPool_, cur_ * kTimingSlots, count, sizeof(values),
+                                  values, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+          uint64_t mask = timestampBits_ == 64 ? UINT64_MAX : ((uint64_t(1) << timestampBits_) - 1);
+          auto ms = [&](unsigned a, unsigned b) {
+            return double((values[b] - values[a]) & mask) * props_.limits.timestampPeriod / 1e6;
+          };
+          gpuMs_ = ms(0, count - 1);
+          if (count == kTimingSlots && log) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "GPU stages frame=%llu uploadDepth=%.3f scene=%.3f postUI=%.3f output=%.3f ms",
+                          (unsigned long long)(frame_ + 1 - kFrames), ms(0,1), ms(1,2), ms(2,3), ms(3,4));
+            log(msg);
+          }
         }
-        timingPending_[cur_]=false;
+        timingPending_[cur_] = 0;
       }
     }
     FreeFrame();
@@ -245,8 +255,8 @@ class Renderer {
     if(timingPool_) {
       VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       vkBeginCommandBuffer(uploads_,&begin);uploadsBegun_=true;
-      vkCmdResetQueryPool(uploads_,timingPool_,cur_*2,2);
-      vkCmdWriteTimestamp(uploads_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timingPool_,cur_*2);
+      vkCmdResetQueryPool(uploads_,timingPool_,cur_*kTimingSlots,kTimingSlots);
+      vkCmdWriteTimestamp(uploads_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timingPool_,cur_*kTimingSlots);
     }
     frameOps_.clear();
   }
@@ -387,7 +397,6 @@ class Renderer {
     uint32_t* out = reinterpret_cast<uint32_t*>(indices_.map + r.indexOffset);
     for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo;
     r.indexCount = uint32_t(tris.size());
-    r.indexType = VK_INDEX_TYPE_UINT32;
     FillConstants(d, r);
     uint32_t blend = xenos::BE32(d.state + (0x2934 - kStateBegin) + 4);  // RB_BLENDCONTROL0
     uint32_t colorMask=xenos::BE32(d.state+(0x28DC-kStateBegin))&15;
@@ -514,6 +523,8 @@ class Renderer {
   // Submits the frame. Presents to the window, or reads back RGBA8 into `readback`.
   bool EndFrame(std::vector<uint8_t>* readback) {
     auto recordStart = std::chrono::steady_clock::now();
+    const bool sample = surface_ && frame_ % 120 == 0;
+    const Op *lastDepth = nullptr, *firstColor = nullptr;
     EndCommandBuffer(uploads_);
     uint32_t imageIndex = 0;
     VkImage present = offscreen_.image;
@@ -527,18 +538,30 @@ class Renderer {
       }
       present = swapchainImages_[imageIndex];
     }
+    const auto acquiredAt = std::chrono::steady_clock::now();
     // Prefer the target identified by the game's present resolve. The width
     // fallback is retained for captures without a known present destination.
     uint64_t main = 0;
     float mainW = 0, mainH = 0;
     std::map<uint64_t, float> heights;  // lowest row each target uses, in game pixels
     for (const Op& op : frameOps_) {
+      if (sample && op.kind == Op::kResolve) {
+        if (op.depthResolve) lastDepth = &op;
+        else if (!firstColor) firstColor = &op;
+      }
       float bottom = op.kind == Op::kDraw ? op.draw.viewport[1] + op.draw.viewport[3]
                      : op.kind == Op::kResolve ? op.rect[3] : 0;
       heights[op.target] = std::max(heights[op.target], bottom);
       uint32_t pitch = PitchOf(op.target);
       if (pitch > PitchOf(main) || (pitch == PitchOf(main) && op.target < main)) main = op.target;
     }
+    // HCU gameplay starts with depth, then scene, then color resolves and UI.
+    // Only split a sample with that ordering. Other frames retain two timestamps.
+    const bool split = timingPool_ && lastDepth && firstColor && lastDepth < firstColor;
+    uint32_t timingCount = 1;
+    auto mark = [&] {
+      vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timingPool_, cur_ * kTimingSlots + timingCount++);
+    };
     if (presentTargetKnown_) main = presentTarget_;
     for (const Op& op : frameOps_)
       if (op.kind == Op::kDraw && op.target == main) {
@@ -556,6 +579,10 @@ class Renderer {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd_, &begin);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, kConstantSet, sets_, 0, nullptr);
+    // All draws use the same uint32 index arena. Dynamic state remains valid
+    // across render passes because every pipeline declares the same states.
+    vkCmdBindIndexBuffer(cmd_, indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
+    const Recorded* previous = nullptr;
     Target* current = nullptr;
     auto endPass = [&] {
       if (current) vkCmdEndRenderPass(cmd_);
@@ -566,9 +593,19 @@ class Renderer {
       uint32_t w = key == main ? uint32_t(rw) : uint32_t(PitchOf(key) * sx + 0.5f);
       return TargetImage(key, std::max(w, 1u), std::max(uint32_t(h * sy + 0.5f), 1u));
     };
-    for (const Op& op : frameOps_) {
+    for (size_t i = 0; i < frameOps_.size(); ++i) {
+      const Op& op = frameOps_[i];
       if (op.kind == Op::kResolve) {
+        // The depth blit below writes the entire destination, even for a
+        // partial source rect. A clear cannot sample the earlier copy.
+        // Revisit this if depth resolves ever write destination subregions.
+        if (op.depthResolve && i + 2 < frameOps_.size() && frameOps_[i + 1].kind == Op::kClear) {
+          const Op& next = frameOps_[i + 2];
+          if (next.kind == Op::kResolve && next.depthResolve && next.resolved == op.resolved)
+            continue;
+        }
         endPass();
+        if (split && &op == firstColor) mark();
         Target* src = use(op.target);
         if(op.depthResolve) {
           constexpr auto aspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -581,6 +618,7 @@ class Renderer {
           vkCmdBlitImage(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,op.resolved->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
           Barrier(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,1,aspects);
           Barrier(cmd_,op.resolved->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,1,aspects);
+          if (split && &op == lastDepth) mark();
           continue;
         }
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -627,25 +665,34 @@ class Renderer {
       const Recorded& r = op.draw;
       VkViewport viewport{r.viewport[0] * sx, r.viewport[1] * sy, r.viewport[2] * sx, r.viewport[3] * sy, 0, 1};
       if (viewport.width <= 0 || viewport.height <= 0) continue;
-      vkCmdSetViewport(cmd_, 0, 1, &viewport);
-      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
+      if (!previous || std::memcmp(previous->viewport, r.viewport, sizeof(r.viewport)) != 0)
+        vkCmdSetViewport(cmd_, 0, 1, &viewport);
+      if (!previous || previous->pipeline != r.pipeline)
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
       auto stencilMasks = [&](VkStencilFaceFlags face, uint32_t value) {
         vkCmdSetStencilReference(cmd_, face, value & 255);
         vkCmdSetStencilCompareMask(cmd_, face, (value >> 8) & 255);
         vkCmdSetStencilWriteMask(cmd_, face, (value >> 16) & 255);
       };
-      stencilMasks(VK_STENCIL_FACE_FRONT_BIT, r.stencilFront);
-      stencilMasks(VK_STENCIL_FACE_BACK_BIT, r.stencilBack);
+      const bool frontChanged = !previous || previous->stencilFront != r.stencilFront;
+      const bool backChanged = !previous || previous->stencilBack != r.stencilBack;
+      if (frontChanged && backChanged && r.stencilFront == r.stencilBack) {
+        stencilMasks(VK_STENCIL_FACE_FRONT_AND_BACK, r.stencilFront);
+      } else {
+        if (frontChanged) stencilMasks(VK_STENCIL_FACE_FRONT_BIT, r.stencilFront);
+        if (backChanged) stencilMasks(VK_STENCIL_FACE_BACK_BIT, r.stencilBack);
+      }
+      previous = &r;
       uint32_t offsets[3] = {r.vsConst, r.psConst, r.shared};
       vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, kConstantSet, 1,
                               &sets_[kConstantSet], 3, offsets);
       VkDeviceSize vo = r.vertexOffset;
       vkCmdBindVertexBuffers(cmd_, 0, 1, &vertices_.buffer, &vo);
-      vkCmdBindIndexBuffer(cmd_, indices_.buffer, r.indexOffset, r.indexType);
-      vkCmdDrawIndexed(cmd_, r.indexCount, 1, 0, 0, 0);
+      vkCmdDrawIndexed(cmd_, r.indexCount, 1, uint32_t(r.indexOffset / sizeof(uint32_t)), 0, 0);
     }
     endPass();
 
+    if (split) mark();
     // The main target, letterboxed, onto the screen (or the offscreen image).
     VkImageLayout presentLayout = surface_ ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     Barrier(cmd_, present, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -680,8 +727,9 @@ class Renderer {
       vkCmdCopyImageToBuffer(cmd_, present, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buffer, 1, &copy);
       if (surface_) Barrier(cmd_, present, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, presentLayout);
     }
-    if(timingPool_) vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timingPool_,cur_*2+1);
+    if (timingPool_) mark();
     vkEndCommandBuffer(cmd_);
+    const auto recordedAt = std::chrono::steady_clock::now();
     VkCommandBuffer cmds[2] = {uploads_, cmd_};
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -711,11 +759,20 @@ class Renderer {
       // gralloc buffers) on every frame.
       if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) swapchainStale_ = true;
     }
-    stats_.recordMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recordStart).count();
+    const auto presentedAt = std::chrono::steady_clock::now();
+    auto ms = [](auto start, auto end) { return std::chrono::duration<double, std::milli>(end - start).count(); };
+    stats_.recordMs = ms(recordStart, presentedAt);
+    if (sample && log) {
+      char msg[224];
+      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u",
+                    (unsigned long long)frame_, ms(recordStart, acquiredAt), ms(acquiredAt, recordedAt),
+                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines);
+      log(msg);
+    }
     // No wait here: the next BeginFrame uses the other frame's resources and
     // only waits for this one when it comes around again.
     pending_[cur_] = true;
-    timingPending_[cur_]=timingPool_!=VK_NULL_HANDLE;
+    timingPending_[cur_] = timingPool_ ? timingCount : 0;
     if (readback) {
       vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
       pending_[cur_] = false;
@@ -1744,7 +1801,9 @@ class Renderer {
   uint32_t queueFamily_ = 0;
   uint32_t timestampBits_=0;
   VkQueryPool timingPool_=VK_NULL_HANDLE;
-  bool timingPending_[2]{};
+  static constexpr uint32_t kFrames = 2;
+  static constexpr uint32_t kTimingSlots = 5;
+  uint32_t timingPending_[kFrames]{};
   double gpuMs_=-1;
   VkCommandPool cmdPool_ = VK_NULL_HANDLE;
   VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -1759,7 +1818,6 @@ class Renderer {
   VkDescriptorPool pool_ = VK_NULL_HANDLE;
   VkDescriptorSet sets_[spirv::kSets]{};
   // Frames in flight (see StashFrame / LoadFrame).
-  static constexpr uint32_t kFrames = 2;
   struct Frame {
     Buffer constants, vertices, indices, staging;
     VkFence fence = VK_NULL_HANDLE;

@@ -1,5 +1,7 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <sys/resource.h>
 #include <time.h>
@@ -34,8 +36,26 @@ void FrameSubmitted() {
   const auto now=Clock::now();
   double currentCpu=ThreadCpuMs();
   if(!initialized) {previousWall=now;previousCpu=currentCpu;initialized=true;return;}
-  elapsed+=std::chrono::duration<double,std::milli>(now-previousWall).count();
-  if(currentCpu>=0 && previousCpu>=0) cpu+=currentCpu-previousCpu;
+  const double interval=std::chrono::duration<double,std::milli>(now-previousWall).count();
+  const double spent=currentCpu>=0 && previousCpu>=0 ? currentCpu-previousCpu : -1;
+  elapsed+=interval;
+  if (spent>=0) cpu+=spent;
+
+  // Use every swap for percentiles. The 120-frame renderer log is sparse.
+  static thread_local std::array<double,300> intervals;
+  static thread_local size_t samples=0;
+  static thread_local double mainCpu=0;
+  intervals[samples++]=interval;
+  if (spent<0) mainCpu=-1;
+  else if (mainCpu>=0) mainCpu+=spent;
+  if (samples==intervals.size()) {
+    std::sort(intervals.begin(), intervals.end());
+    const auto over=intervals.end()-std::upper_bound(intervals.begin(), intervals.end(), 16.67);
+    REXLOG_INFO("HCU swaps n={} mainCpu={:.2f}ms p95={:.2f}ms p99={:.2f}ms max={:.2f}ms over16.67={}",
+                samples, mainCpu<0 ? -1.0 : mainCpu/samples, intervals[284], intervals[296], intervals.back(), over);
+    samples=0;
+    mainCpu=0;
+  }
   previousWall=now;previousCpu=currentCpu;
   ++count;
   if(elapsed<500) return;

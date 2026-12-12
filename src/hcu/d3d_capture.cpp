@@ -191,6 +191,12 @@ Bytes Snapshot(const Arguments& a) {
   if ((!dump || failed) && !hcu::native_backend::Enabled()) return {};
   const auto* state = Virtual(a.device + kStateBegin, kStateEnd-kStateBegin);
   if (!state) { ++rejected; return {}; }
+  if (!dump && (a.entry==4 || a.entry==5)) {
+    // As in the capture record, f1 occupies r7 and stencil follows in r8.
+    const uint8_t* rect = a.entry==5 ? Virtual(a.regs[2],64) : nullptr;
+    hcu::native_backend::SubmitTarget(state,a.entry,a.regs[1],rect,Virtual(a.regs[3],64),a.f1,a.regs[5]);
+    return {};
+  }
   const uint32_t vs = LoadBE32(state,kVS-kStateBegin), ps = LoadBE32(state,kPS-kStateBegin);
   const uint32_t ib = LoadBE32(state,kIB-kStateBegin);
   auto hashOf = [](uint32_t object) { auto it=shaders.find(object); return it==shaders.end()?0ull:it->second.hash; };
@@ -229,8 +235,7 @@ Bytes Snapshot(const Arguments& a) {
   // Clear/resolve pointer arguments copied before the guest mutates them.
   // UP wrappers are mapped separately; raw arguments and begin/end are retained.
   for(uint32_t r=2;r<8;++r) {
-    const bool needed = dump || ((a.entry==4 || a.entry==5) && r<=3);
-    auto* p=needed?Virtual(a.regs[r],64):nullptr;
+    auto* p=dump?Virtual(a.regs[r],64):nullptr;
     Put(data,uint32_t(p?64:0));
     if(p) Append(data,p,64);
   }

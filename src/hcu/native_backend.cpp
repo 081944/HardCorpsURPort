@@ -81,7 +81,6 @@ void Submit(const uint8_t* d,uint32_t size) {
     call.declaration=d+140+stateSize;call.declarationSize=declSize;
     SubmitDraw(call);return;
   }
-  if(!frameOpen) {renderer->BeginFrame();frameOpen=true;}
   std::array<const uint8_t*,6> pointers{};std::array<uint32_t,6> lengths{};
   size_t q=140+stateSize+declSize;
   for(uint32_t k=0;k<6;++k) {
@@ -89,23 +88,33 @@ void Submit(const uint8_t* d,uint32_t size) {
     lengths[k]=U32(d,q);q+=4;if(q+lengths[k]>size) return;
     pointers[k]=lengths[k]?d+q:nullptr;q+=lengths[k];
   }
-  if(entry==4 && (U32(d,20)&63)) {
+  double depth;std::memcpy(&depth,d+84,8);
+  SubmitTarget(state, entry, U32(d,20), lengths[0]>=16 ? pointers[0] : nullptr,
+               lengths[1]>=(entry==4 ? 16u : 52u) ? pointers[1] : nullptr, depth, U32(d,36));
+}
+
+// Consume borrowed D3D state immediately. The renderer retains only decoded values.
+void SubmitTarget(const uint8_t* state, uint32_t entry, uint32_t flags, const uint8_t* rectData,
+                  const uint8_t* value, double depth, uint32_t stencil) {
+  if (!renderer) return;
+  if (!frameOpen) {renderer->BeginFrame();frameOpen=true;}
+  if (entry==4 && (flags&63)) {
     uint32_t argb=0;
-    if(lengths[1]>=16) {
-      uint32_t channels[4];for(uint32_t k=0;k<4;++k) {
-        auto bits=xenos::BE32(pointers[1]+k*4);float value;std::memcpy(&value,&bits,4);
-        channels[k]=uint32_t(std::clamp(value,0.f,1.f)*255+.5f);
+    if (value) {
+      uint32_t channels[4];
+      for (uint32_t k=0;k<4;++k) {
+        auto bits=xenos::BE32(value+k*4);float channel;std::memcpy(&channel,&bits,4);
+        channels[k]=uint32_t(std::clamp(channel,0.f,1.f)*255+.5f);
       }
       argb=channels[3]<<24|channels[0]<<16|channels[1]<<8|channels[2];
     }
-    double depth;std::memcpy(&depth,d+84,8);
-    const auto flags=U32(d,20);
-    // f1 occupies the r7 argument slot; the stencil value follows in r8.
-    renderer->Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),U32(d,36));
-  } else if(entry==5 && lengths[1]>=52) {
-    int32_t rect[4];for(uint32_t k=0;k<4;++k) rect[k]=lengths[0]>=16?int32_t(xenos::BE32(pointers[0]+k*4)):0;
-    renderer->Resolve(state,lengths[0]>=16?rect:nullptr,pointers[1]+28,(U32(d,20)&4)!=0);
-    auto destination=xenos::DecodeFetch(pointers[1]+28);
+    renderer->Clear(state,argb,(flags&15?1u:0u)|(flags&16?2u:0u)|(flags&32?4u:0u),float(depth),stencil);
+  } else if (entry==5 && value) {
+    int32_t rect[4];
+    if (rectData)
+      for (uint32_t k=0;k<4;++k) rect[k]=int32_t(xenos::BE32(rectData+k*4));
+    renderer->Resolve(state,rectData?rect:nullptr,value+28,(flags&4)!=0);
+    auto destination=xenos::DecodeFetch(value+28);
     if(destination.width==1280 && destination.height==720 && destination.format==6)
       renderer->SetPresentTarget(native::Renderer::TargetOf(state));
   }
