@@ -210,6 +210,7 @@ class Renderer {
     lastVS_.bytes = lastPS_.bytes = 0;
     sharedValid_ = false;
     stats_.draws = stats_.skipped = 0;
+    mergedDraws_ = 0;
     stats_.resourceFailures = 0;
     presentTargetKnown_ = false;
     stats_.newPipelines = stats_.newTextures = stats_.reuploads = 0;
@@ -414,8 +415,6 @@ class Renderer {
     Recorded r{};
     r.vertexOffset = CopyVertices(vb + begin, uint32_t(bytes), *layout);
     r.indexOffset = indices_.Alloc(tris.size() * 4, 4);
-    uint32_t* out = reinterpret_cast<uint32_t*>(indices_.map + r.indexOffset);
-    for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo;
     r.indexCount = uint32_t(tris.size());
     FillConstants(d, r);
     uint32_t blend = xenos::BE32(d.state + (0x2934 - kStateBegin) + 4);  // RB_BLENDCONTROL0
@@ -432,12 +431,41 @@ class Renderer {
     if (!r.pipeline) { ++stats_.skipped; return; }
     r.target = TargetOf(d.state);
     GameViewport(d.state, r.viewport);
+
+    // Strip restart/winding has already been expanded. Rebase only while
+    // writing the new indices, never read back from the GPU upload buffer.
+    Recorded* batch = powerSaving_ ? AdjacentBatch(d, r, stride) : nullptr;
+    uint32_t bias = batch ? uint32_t((r.vertexOffset - batch->vertexOffset) / stride) : 0;
+    auto* out = reinterpret_cast<uint32_t*>(indices_.map + r.indexOffset);
+    for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo + bias;
+    ++stats_.draws;
+    if (batch) {
+      batch->indexCount += r.indexCount;
+      ++mergedDraws_;
+      return;
+    }
     Op op{};
     op.kind = Op::kDraw;
     op.target = r.target;
     op.draw = r;
     frameOps_.push_back(op);
-    ++stats_.draws;
+  }
+
+  Recorded* AdjacentBatch(const DrawCall& d, const Recorded& next, uint32_t stride) {
+    // Only these scene shader pairs have been checked to use neither
+    // VertexIndex nor PrimitiveId. Do not change draw order or cross a clear.
+    bool compatible = (d.ps == 0xE862025E7D402874ull &&
+                       (d.vs == 0x4D2E0142FEC8BFB3ull || d.vs == 0x2597B57605B0DB51ull)) ||
+                      (d.ps == 0xEC649FEBB75FBC8Eull && d.vs == 0x58346269C747F574ull);
+    if (!compatible || frameOps_.empty() || frameOps_.back().kind != Op::kDraw) return nullptr;
+    Recorded& prev = frameOps_.back().draw;
+    if (prev.target != next.target || prev.pipeline != next.pipeline ||
+        prev.vsConst != next.vsConst || prev.psConst != next.psConst || prev.shared != next.shared ||
+        prev.stencilFront != next.stencilFront || prev.stencilBack != next.stencilBack ||
+        std::memcmp(prev.viewport, next.viewport, sizeof(next.viewport)) ||
+        prev.indexOffset + prev.indexCount * sizeof(uint32_t) != next.indexOffset ||
+        (next.vertexOffset - prev.vertexOffset) % stride != 0) return nullptr;
+    return &prev;
   }
 
   // Render target identity: EDRAM base and format (RB_COLOR_INFO) and pitch
@@ -624,7 +652,17 @@ class Renderer {
     float pw = std::min(float(extent_.width), extent_.height * aspect_), ph = pw / aspect_;
     float rw = renderHeight_ ? float(renderHeight_ * 16 / 9) : std::max(1.0f, std::round(pw * renderScale_));
     float rh = renderHeight_ ? float(renderHeight_) : std::max(1.0f, std::round(ph * renderScale_));
-    float sx = rw / mainW, sy = rh / mainH;  // game pixels -> target image pixels
+    const float mainScaleX = rw / mainW, mainScaleY = rh / mainH;
+    // HCU's small format-2 offscreen targets form the bloom chain. Their
+    // resolved textures stay at guest size even at 1080p. Avoid supersampling
+    // just these passes. Keep main color, HUD and shadow depth unchanged.
+    auto nativeBloom = [&](uint64_t key) {
+      if (!powerSaving_ || renderHeight_ <= 720 || key == main || (key >> 16) != 0x20000) return false;
+      switch (PitchOf(key)) {
+        case 80: case 160: case 240: case 480: case 640: return true;
+        default: return false;
+      }
+    };
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -639,13 +677,15 @@ class Renderer {
       if (current) vkCmdEndRenderPass(cmd_);
       current = nullptr;
     };
-    auto use = [&](uint64_t key) -> Target* {
+    auto use = [&](uint64_t key, float sx, float sy) -> Target* {
       float h = std::max(heights[key], key == main ? mainH : 1.0f);
       uint32_t w = key == main ? uint32_t(rw) : uint32_t(PitchOf(key) * sx + 0.5f);
       return TargetImage(key, std::max(w, 1u), std::max(uint32_t(h * sy + 0.5f), 1u));
     };
     for (size_t i = 0; i < frameOps_.size(); ++i) {
       const Op& op = frameOps_[i];
+      const bool nativeSize = nativeBloom(op.target);
+      const float sx = nativeSize ? 1.f : mainScaleX, sy = nativeSize ? 1.f : mainScaleY;
       if (op.kind == Op::kResolve) {
         // The depth blit below writes the entire destination, even for a
         // partial source rect. A clear cannot sample the earlier copy.
@@ -657,7 +697,7 @@ class Renderer {
         }
         endPass();
         if (split && &op == firstColor) mark();
-        Target* src = use(op.target);
+        Target* src = use(op.target, sx, sy);
         if(op.depthResolve) {
           constexpr auto aspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
           VkImage dst = op.resolved->image.image;
@@ -711,7 +751,7 @@ class Renderer {
       }
       if (!current || current->key != op.target) {
         endPass();
-        current = use(op.target);
+        current = use(op.target, sx, sy);
         Transition(current, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = renderPass_;
@@ -738,7 +778,8 @@ class Renderer {
       const Recorded& r = op.draw;
       VkViewport viewport{r.viewport[0] * sx, r.viewport[1] * sy, r.viewport[2] * sx, r.viewport[3] * sy, 0, 1};
       if (viewport.width <= 0 || viewport.height <= 0) continue;
-      if (!previous || std::memcmp(previous->viewport, r.viewport, sizeof(r.viewport)) != 0)
+      if (!previous || previous->target != r.target ||
+          std::memcmp(previous->viewport, r.viewport, sizeof(r.viewport)) != 0)
         vkCmdSetViewport(cmd_, 0, 1, &viewport);
       if (!previous || previous->pipeline != r.pipeline)
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
@@ -786,7 +827,7 @@ class Renderer {
       // Only the rendered area: the image keeps its largest size when the
       // render scale goes down.
       blit.srcOffsets[1] = {std::min(int32_t(rw), int32_t(t->active.width)),
-                            std::min(int32_t(std::round(mainH * sy)), int32_t(t->active.height)), 1};
+                            std::min(int32_t(std::round(mainH * mainScaleY)), int32_t(t->active.height)), 1};
       int32_t x0 = int32_t((extent_.width - pw) / 2), y0 = int32_t((extent_.height - ph) / 2);
       blit.dstOffsets[0] = {x0, y0, 0};
       blit.dstOffsets[1] = {x0 + int32_t(pw), y0 + int32_t(ph), 1};
@@ -839,9 +880,9 @@ class Renderer {
     stats_.recordMs = ms(recordStart, presentedAt);
     if (sample && log) {
       char msg[224];
-      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u",
+      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u powerSaving=%u merged=%u",
                     (unsigned long long)frame_, ms(recordStart, acquiredAt), ms(acquiredAt, recordedAt),
-                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines);
+                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines, unsigned(powerSaving_), mergedDraws_);
       log(msg);
     }
     // No wait here: the next BeginFrame uses the other frame's resources and
@@ -902,6 +943,7 @@ class Renderer {
     reportedSceneSize_ = false;
   }
 
+  void SetPowerSaving(bool enabled) { powerSaving_ = enabled; }
   void SetSpriteSmoothing(bool enabled) { smoothSprites_ = enabled; }
 
   uint32_t width() const { return extent_.width; }
@@ -1953,6 +1995,8 @@ class Renderer {
   float renderScale_ = 1.0f;
   uint32_t renderHeight_ = 0;
   bool smoothSprites_ = false;
+  bool powerSaving_ = false;
+  uint32_t mergedDraws_ = 0;
   bool reportedSceneSize_ = false;
   VkExtent2D extent_{};
   bool ready_ = false;

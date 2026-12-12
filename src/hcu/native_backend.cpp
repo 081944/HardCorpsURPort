@@ -20,11 +20,13 @@ SDL_Window* window=nullptr;
 bool frameOpen=false;
 std::atomic<uint32_t> requestedHeight{0};
 std::atomic<bool> smoothSprites{true};
+std::atomic<bool> powerSaving{true};
 
 void BeginFrameIfNeeded() {
   if (frameOpen) return;
   renderer->SetRenderHeight(requestedHeight.load(std::memory_order_relaxed));
   renderer->SetSpriteSmoothing(smoothSprites.load(std::memory_order_relaxed));
+  renderer->SetPowerSaving(powerSaving.load(std::memory_order_relaxed));
   renderer->BeginFrame();
   frameOpen=true;
 }
@@ -41,6 +43,10 @@ VkSurfaceKHR MakeSurface(VkInstance instance) {
   vkCreateAndroidSurfaceKHR(instance,&info,nullptr,&surface);
   return surface;
 }
+}
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_PauseMenuView_nativeSetPowerSaving(
+    JNIEnv*, jclass, jboolean enabled) {
+  powerSaving.store(enabled == JNI_TRUE, std::memory_order_relaxed);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_PauseMenuView_nativeSetSpriteSmoothing(
     JNIEnv*, jclass, jboolean enabled) {

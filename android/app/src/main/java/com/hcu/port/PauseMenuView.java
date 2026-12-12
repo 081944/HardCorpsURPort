@@ -44,6 +44,8 @@ final class PauseMenuView extends FrameLayout {
     private final Listener listener;
     private final List<View> rows = new ArrayList<>();
     private final List<Runnable> activations = new ArrayList<>();
+    private static native void nativeSetPowerSaving(boolean enabled);
+    private static final String POWER_SAVING = "render_power_saving";
     private static native void nativeSetSpriteSmoothing(boolean enabled);
     private static final String SMOOTH_SPRITES = "smooth_sprites";
     private final RenderResolution resolution;
@@ -91,6 +93,12 @@ final class PauseMenuView extends FrameLayout {
         sizeRow.addView(resolution);
         register(sizeRow, () -> resolution.step(1));
         SharedPreferences prefs = context.getSharedPreferences("hcu", Context.MODE_PRIVATE);
+        boolean powerSaving = prefs.getBoolean(POWER_SAVING, true);
+        nativeSetPowerSaving(powerSaving);
+        addToggle(panel, "节能渲染", "合并场景绘制，降低泛光开销，保留场景分辨率", powerSaving, enabled -> {
+            nativeSetPowerSaving(enabled);
+            prefs.edit().putBoolean(POWER_SAVING, enabled).apply();
+        });
         boolean smoothing = prefs.getBoolean(SMOOTH_SPRITES, true);
         nativeSetSpriteSmoothing(smoothing);
         addToggle(panel, "角色与界面平滑", "柔化像素边缘，关闭可恢复原画", smoothing, enabled -> {
