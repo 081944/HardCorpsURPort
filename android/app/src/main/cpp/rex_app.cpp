@@ -111,6 +111,7 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
 
 #if defined(__ANDROID__)
 #include <link.h>
+#include "hcu_affinity.h"
 #include <sys/mman.h>
 #include <unistd.h>
 #include <android/log.h>
@@ -149,53 +150,13 @@ struct ThreadStartArg {
   int detachstate;
 };
 
-static void ConfigurePerformanceThread() {
-  // Request real-time round-robin scheduling (SCHED_RR) for the main thread
-  struct sched_param sp;
-  std::memset(&sp, 0, sizeof(sp));
-  sp.sched_priority = 1;
-  pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
-
-  // Set thread priority (nice -10 for high performance game threads)
-  setpriority(PRIO_PROCESS, 0, -10);
-
-  // Set CPU affinity to Big + Prime cores
-  int num_cores = sysconf(_SC_NPROCESSORS_CONF);
-  if (num_cores > 1) {
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    if (num_cores >= 8) {
-      // Typically on Snapdragon 8-core: cores 4, 5, 6 are Gold/Big and 7 is Prime
-      for (int i = 4; i < num_cores; ++i) {
-        CPU_SET(i, &cpuset);
-      }
-    } else if (num_cores >= 4) {
-      for (int i = num_cores / 2; i < num_cores; ++i) {
-        CPU_SET(i, &cpuset);
-      }
-    } else {
-      for (int i = 0; i < num_cores; ++i) {
-        CPU_SET(i, &cpuset);
-      }
-    }
-    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
-  }
-}
-
 static void* PerformanceThreadWrapper(void* arg) {
   auto* t_arg = reinterpret_cast<ThreadStartArg*>(arg);
   void* (*real_start)(void*) = t_arg->real_start;
   void* real_arg = t_arg->real_arg;
   delete t_arg;
 
-  // Do NOT call ConfigurePerformanceThread() here for worker/streaming/audio threads.
-  // Pinning ALL threads to the big/prime cores with nice -10 causes them to fight
-  // for the same cores, starves background texture streaming (causing white textures),
-  // leaves LITTLE cores completely idle, and triggers severe thermal throttling.
-  // The Android Linux scheduler with EAS (Energy Aware Scheduling) manages
-  // thread distribution across big.LITTLE cores automatically.
-  // ConfigurePerformanceThread() is only called once for the main thread in InitBionicPthreadFix.
-
+  hcu::affinity::ResetInheritedPrimeMask();
   return real_start(real_arg);
 }
 
@@ -331,6 +292,8 @@ static int HookedPthreadSetNameNp(pthread_t thread, const char* name) {
       tid = g_real_pthread_gettid_np(thread);
     }
 
+    if (tid <= 0) return res;
+    hcu::affinity::ConfigureNamedThread(tid, name);
     if (strstr(name, "Audio") != nullptr ||
         strstr(name, "EARS") != nullptr ||
         strstr(name, "Dac") != nullptr ||
@@ -549,8 +512,7 @@ static void InitBionicPthreadFix() {
   if (!g_real_pthread_setname_np) g_real_pthread_setname_np = (int(*)(pthread_t, const char*))dlsym(RTLD_DEFAULT, "pthread_setname_np");
 
   dl_iterate_phdr(DlIteratePatchCallback, nullptr);
-  ConfigurePerformanceThread();
-  __android_log_print(ANDROID_LOG_INFO, "BionicPthreadFix", "Bionic pthread hooks initialized successfully and main thread configured for Big.LITTLE performance cores!");
+  __android_log_print(ANDROID_LOG_INFO, "BionicPthreadFix", "Bionic pthread hooks initialized");
 }
 
 }  // namespace

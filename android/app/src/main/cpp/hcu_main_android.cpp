@@ -76,7 +76,6 @@ extern "C" SDLMAIN_DECLSPEC int SDLCALL SDL_main(int argc, char* argv[]) {
     for (size_t i = 0; i < std::min(names.size(), remaining.size()); ++i) parsed[names[i]] = remaining[i];
     app->SetParsedArguments(std::move(parsed));
     if (!app->OnInitialize()) throw std::runtime_error("ReXGlue initialization failed (see Games/HardCorpsUprising/logs)");
-    hcu::affinity::StartAffinitySupervisor();
     __android_log_print(ANDROID_LOG_INFO, "HcuDiagnostics", "Entering SDL message loop");
     int result = context.RunMainMessageLoop();
     app->InvokeOnDestroy();
