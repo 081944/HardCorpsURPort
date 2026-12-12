@@ -15,17 +15,37 @@ the same Rayman reference and retains its embedded MIT license.
 Shaders and captures are private game data and belong under `build/` on host
 and `Games/HardCorpsUprising/` on device.
 
-Deploy SPIR-V files directly into `cache/native_renderer/spirv/` under that
-Games directory. Avoid pushing the directory into itself with ADB, which
-creates an extra nested `spirv` directory. Newly registered shader containers
-are written to `cache/native_renderer/containers/` for translation on the host.
+## Collect shaders before playing
 
-Let the title idle until Opening.wmv actually plays before collecting containers.
-The movie uses `9D7D9F03C1801F8D_vs` and `247180442A9D01BC_ps`; a title-only
-capture misses both. Run `tools/build-native-shaders.ps1` for the full local
-container set, or use `-Reports` for a targeted test. HCU needs inline literal
-constants, including the movie YUV coefficients, not Renut's extra UBO uploads.
-Restart the game after refreshing the cache: missing modules are cached too.
+Use PowerShell 7 from the project root after extracting the base game and DLC
+and preparing the project's ReXGlue source. The scanner uses Python with
+`xxhash` and `pycryptodome`. The build uses the NDK's `spirv-val`.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+./tools/build-native-shaders.ps1 -ScanGame
+./tools/sync-native-shaders.ps1 -Serial c53b4da -FillMissing
+```
+
+`-ScanGame` checks each extracted file against its STFS manifest, reads the
+pinned XEX image in memory and saves containers by their runtime XXH3 names.
+The inventory under `build/native/shaders/inventory.json` lists source files
+and byte offsets. XEX offsets refer to the loaded image. The current base game
+and three DLC yield 176 vertex and 1,819 pixel shaders, including Opening.wmv
+and the jungle bright pass. The translator needs inline literal constants for
+the movie's YUV coefficients. Long post-process variants need registers above r31.
+
+`-AllContainers` rebuilds the existing local collection without scanning.
+`-Reports` selects shader pairs from capture reports. Add `-MissingOnly` to
+reuse valid SPIR-V after an interrupted build with the same translator and
+settings. Rebuild fully after changing the shader ABI or translation settings.
+
+Without `-FillMissing` the sync script only audits the device. It compares
+the latest full build's hashes to files directly under `cache/native_renderer/spirv/`
+and flags runtime containers outside the build. With `-FillMissing` it copies
+only absent files and verifies the hashes. A conflicting file stops sync.
+Restart at a convenient point if the running game already cached a missing
+module. No game restart is performed by the scripts.
 
 Rebuild and update the full shader set together with the native library for
 the UINT vertex layout. Older `BLENDINDICES0` shaders expect floats. The new
