@@ -277,7 +277,8 @@ class Renderer {
   // destFetch (its fetch constant, big-endian). Later draws that fetch that
   // address sample the copy instead of decoding guest memory, which the GPU
   // would have written on the console.
-  void Resolve(const uint8_t* state, const int32_t* rect, const uint8_t* destFetch, bool depth=false) {
+  void Resolve(const uint8_t* state, const int32_t* rect, const uint8_t* destFetch,
+               bool depth=false, bool sceneColor=false) {
     xenos::TextureFetch t = xenos::DecodeFetch(destFetch);
     // The destination texture's header carries its virtual address, while the
     // draws that later sample it fetch by physical address: translate, the way
@@ -301,6 +302,21 @@ class Renderer {
       float v[4];
       GameViewport(state, v);
       op.rect[0] = v[0], op.rect[1] = v[1], op.rect[2] = v[0] + v[2], op.rect[3] = v[1] + v[3];
+    }
+    // HCU's full scene is sampled again with normalized UVs by the final
+    // bloom composite. Keeping this copy at 720p would discard scene detail.
+    // Leave tiled depth, bloom levels and the guest present copy unchanged.
+    if (sceneColor && renderHeight_ && !depth && !rect && t.format == 6 &&
+        t.width == 1280 && t.height == 720 && PitchOf(op.target) == 1280 &&
+        op.rect[0] == 0 && op.rect[1] == 0 && op.rect[2] == 1280 && op.rect[3] == 720) {
+      t.width = renderHeight_ * 16 / 9;
+      t.height = renderHeight_;
+      if (log && !reportedSceneSize_) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "Scene color resolve %ux%u", t.width, t.height);
+        log(msg);
+        reportedSceneSize_ = true;
+      }
     }
     op.resolved = ResolvedFor(t);
     if (op.resolved) frameOps_.push_back(op);
@@ -572,7 +588,8 @@ class Renderer {
     // pw x ph: the picture on screen. rw x rh: the size it is rendered at
     // (render scale), stretched to pw x ph by the final blit.
     float pw = std::min(float(extent_.width), extent_.height * aspect_), ph = pw / aspect_;
-    float rw = std::max(1.0f, std::round(pw * renderScale_)), rh = std::max(1.0f, std::round(ph * renderScale_));
+    float rw = renderHeight_ ? float(renderHeight_ * 16 / 9) : std::max(1.0f, std::round(pw * renderScale_));
+    float rh = renderHeight_ ? float(renderHeight_) : std::max(1.0f, std::round(ph * renderScale_));
     float sx = rw / mainW, sy = rh / mainH;  // game pixels -> target image pixels
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -613,7 +630,7 @@ class Renderer {
           Barrier(cmd_,op.resolved->image.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,aspects);
           VkImageBlit blit{};blit.srcSubresource=blit.dstSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
           blit.srcOffsets[0]={int32_t(op.rect[0]*sx),int32_t(op.rect[1]*sy),0};
-          blit.srcOffsets[1]={std::min(int32_t(op.rect[2]*sx+.5f),int32_t(src->width)),std::min(int32_t(op.rect[3]*sy+.5f),int32_t(src->height)),1};
+          blit.srcOffsets[1]={std::min(int32_t(op.rect[2]*sx+.5f),int32_t(src->active.width)),std::min(int32_t(op.rect[3]*sy+.5f),int32_t(src->active.height)),1};
           blit.dstOffsets[1]={int32_t(op.resolved->width),int32_t(op.resolved->height),1};
           vkCmdBlitImage(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,op.resolved->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
           Barrier(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,1,aspects);
@@ -626,8 +643,8 @@ class Renderer {
         VkImageBlit blit{};
         blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.srcOffsets[0] = {int32_t(op.rect[0] * sx), int32_t(op.rect[1] * sy), 0};
-        blit.srcOffsets[1] = {std::min(int32_t(op.rect[2] * sx + 0.5f), int32_t(src->width)),
-                              std::min(int32_t(op.rect[3] * sy + 0.5f), int32_t(src->height)), 1};
+        blit.srcOffsets[1] = {std::min(int32_t(op.rect[2] * sx + 0.5f), int32_t(src->active.width)),
+                              std::min(int32_t(op.rect[3] * sy + 0.5f), int32_t(src->active.height)), 1};
         blit.dstOffsets[1] = {int32_t(op.resolved->width), int32_t(op.resolved->height), 1};
         if (blit.srcOffsets[1].x > blit.srcOffsets[0].x && blit.srcOffsets[1].y > blit.srcOffsets[0].y)
           vkCmdBlitImage(cmd_, src->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, op.resolved->image.image,
@@ -642,10 +659,9 @@ class Renderer {
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = renderPass_;
         rb.framebuffer = current->framebuffer;
-        rb.renderArea = {{0, 0}, {current->width, current->height}};
+        rb.renderArea = {{0, 0}, current->active};
         vkCmdBeginRenderPass(cmd_, &rb, VK_SUBPASS_CONTENTS_INLINE);
-        VkRect2D scissor{{0, 0}, {current->width, current->height}};
-        vkCmdSetScissor(cmd_, 0, 1, &scissor);
+        vkCmdSetScissor(cmd_, 0, 1, &rb.renderArea);
       }
       if (op.kind == Op::kClear) {
         VkClearAttachment ca[2]{};uint32_t count=0;
@@ -658,7 +674,7 @@ class Renderer {
           ca[count].aspectMask=((op.clearFlags&2)?VK_IMAGE_ASPECT_DEPTH_BIT:0)|((op.clearFlags&4)?VK_IMAGE_ASPECT_STENCIL_BIT:0);
           ca[count++].clearValue.depthStencil={op.clearDepth,op.clearStencil};
         }
-        VkClearRect cr{{{0, 0}, {current->width, current->height}}, 0, 1};
+        VkClearRect cr{{{0, 0}, current->active}, 0, 1};
         vkCmdClearAttachments(cmd_, count, ca, 1, &cr);
         continue;
       }
@@ -710,8 +726,8 @@ class Renderer {
       blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
       // Only the rendered area: the image keeps its largest size when the
       // render scale goes down.
-      blit.srcOffsets[1] = {std::min(int32_t(rw), int32_t(t->width)),
-                            std::min(int32_t(std::round(mainH * sy)), int32_t(t->height)), 1};
+      blit.srcOffsets[1] = {std::min(int32_t(rw), int32_t(t->active.width)),
+                            std::min(int32_t(std::round(mainH * sy)), int32_t(t->active.height)), 1};
       int32_t x0 = int32_t((extent_.width - pw) / 2), y0 = int32_t((extent_.height - ph) / 2);
       blit.dstOffsets[0] = {x0, y0, 0};
       blit.dstOffsets[1] = {x0 + int32_t(pw), y0 + int32_t(ph), 1};
@@ -818,6 +834,14 @@ class Renderer {
   // frame is stretched to the screen. Takes effect on the next frame.
   void SetRenderScale(float scale) { renderScale_ = std::clamp(scale, 0.25f, 1.0f); }
   float renderScale() const { return renderScale_; }
+
+  // Set on the game thread before BeginFrame. Zero preserves the original
+  // screen-sized target and the guest's 720p scene resolve.
+  void SetRenderHeight(uint32_t height) {
+    if (height == renderHeight_) return;
+    renderHeight_ = height;
+    reportedSceneSize_ = false;
+  }
 
   uint32_t width() const { return extent_.width; }
   uint32_t height() const { return extent_.height; }
@@ -1048,6 +1072,7 @@ class Renderer {
     Image depth;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     uint32_t width = 0, height = 0;
+    VkExtent2D active{};
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   };
   struct Resolved {
@@ -1070,7 +1095,13 @@ class Renderer {
   // The image behind a render target, (re)created at the size this frame needs.
   Target* TargetImage(uint64_t key, uint32_t w, uint32_t h) {
     Target& t = targets_[key];
-    if (t.image.image && t.width >= w && t.height >= h) return &t;
+    // Reuse larger allocations when switching down, but limit tile loads,
+    // clears and stores to the current frame's actual render area.
+    t.active = {w, h};
+    if (t.image.image && t.width >= w && t.height >= h) {
+      if (!renderHeight_) t.active = {t.width, t.height};
+      return &t;
+    }
     if (t.image.image) {  // grow: wait for the frames in flight, which may still use the old one
       vkQueueWaitIdle(queue_);
       vkDestroyFramebuffer(device_, t.framebuffer, nullptr);
@@ -1080,6 +1111,7 @@ class Renderer {
     }
     t.key = key;
     t.width = w, t.height = h;
+    if (!renderHeight_) t.active = {w, h};
     t.image = CreateImage(w, h, kTargetFormat,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1118,7 +1150,12 @@ class Renderer {
   Resolved* ResolvedFor(const xenos::TextureFetch& t) {
     uint64_t key = uint64_t(t.base) << 32 | t.width << 16 | t.height;
     auto it = resolved_.find(key);
-    if (it != resolved_.end()) return &it->second;
+    if (it != resolved_.end()) {
+      // Returning to a previously selected size must rebind this guest
+      // address too. Recorded draws retain their original descriptor index.
+      resolvedByBase_[t.base] = &it->second;
+      return &it->second;
+    }
     if (!HasTextureSlot()) return nullptr;
     Resolved& r = resolved_[key];
     r.width = t.width, r.height = t.height;
@@ -1784,6 +1821,8 @@ class Renderer {
   LayoutSource layoutSource_;
   float aspect_ = 16.0f / 9.0f;
   float renderScale_ = 1.0f;
+  uint32_t renderHeight_ = 0;
+  bool reportedSceneSize_ = false;
   VkExtent2D extent_{};
   bool ready_ = false;
   std::string error_;

@@ -5,6 +5,7 @@
 #include <rex/memory.h>
 #include <SDL3/SDL.h>
 #include <android/native_window.h>
+#include <jni.h>
 #include <array>
 #include <atomic>
 #include <fstream>
@@ -17,6 +18,14 @@ namespace {
 std::unique_ptr<native::Renderer> renderer;
 SDL_Window* window=nullptr;
 bool frameOpen=false;
+std::atomic<uint32_t> requestedHeight{0};
+
+void BeginFrameIfNeeded() {
+  if (frameOpen) return;
+  renderer->SetRenderHeight(requestedHeight.load(std::memory_order_relaxed));
+  renderer->BeginFrame();
+  frameOpen=true;
+}
 std::atomic<double> gpuMs{-1};
 uint32_t U32(const uint8_t* p,size_t offset) {uint32_t v;std::memcpy(&v,p+offset,4);return v;}
 uint64_t U64(const uint8_t* p,size_t offset) {uint64_t v;std::memcpy(&v,p+offset,8);return v;}
@@ -30,6 +39,13 @@ VkSurfaceKHR MakeSurface(VkInstance instance) {
   vkCreateAndroidSurfaceKHR(instance,&info,nullptr,&surface);
   return surface;
 }
+}
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_RenderResolution_nativeSetHeight(
+    JNIEnv*, jclass, jint height) {
+  // The Android menu may be changing a setting while Present is paused.
+  // Only the guest thread may touch renderer resources.
+  if (height == 0 || height == 720 || height == 900 || height == 1080)
+    requestedHeight.store(uint32_t(height), std::memory_order_relaxed);
 }
 bool Enabled() {return REXCVAR_GET(hcu_native_renderer);}
 void Initialize(rex::memory::Memory* memory) {
@@ -62,7 +78,7 @@ void Initialize(rex::memory::Memory* memory) {
 }
 void SubmitDraw(native::DrawCall call) {
   if (!renderer) return;
-  if (!frameOpen) {renderer->BeginFrame();frameOpen=true;}
+  BeginFrameIfNeeded();
   uint64_t signature=0xcbf29ce484222325ull;
   for(uint32_t k=52;k<call.declarationSize;++k)
     if((k-52)%12!=11) signature=(signature^call.declaration[k])*0x100000001b3ull;
@@ -97,7 +113,7 @@ void Submit(const uint8_t* d,uint32_t size) {
 void SubmitTarget(const uint8_t* state, uint32_t entry, uint32_t flags, const uint8_t* rectData,
                   const uint8_t* value, double depth, uint32_t stencil) {
   if (!renderer) return;
-  if (!frameOpen) {renderer->BeginFrame();frameOpen=true;}
+  BeginFrameIfNeeded();
   if (entry==4 && (flags&63)) {
     uint32_t argb=0;
     if (value) {
@@ -113,7 +129,8 @@ void SubmitTarget(const uint8_t* state, uint32_t entry, uint32_t flags, const ui
     int32_t rect[4];
     if (rectData)
       for (uint32_t k=0;k<4;++k) rect[k]=int32_t(xenos::BE32(rectData+k*4));
-    renderer->Resolve(state,rectData?rect:nullptr,value+28,(flags&4)!=0);
+    // 0x200 copies the scene before bloom. 0x100 is the final guest present.
+    renderer->Resolve(state,rectData?rect:nullptr,value+28,(flags&4)!=0,flags==0x200);
     auto destination=xenos::DecodeFetch(value+28);
     if(destination.width==1280 && destination.height==720 && destination.format==6)
       renderer->SetPresentTarget(native::Renderer::TargetOf(state));
