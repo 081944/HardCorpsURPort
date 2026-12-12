@@ -118,7 +118,7 @@ void Present() {
   static uint32_t frames=0;
   if(++frames%120==0) {
     const auto& s=renderer->stats();
-    REXLOG_INFO("HCU native LIVE frame={} draws={} skipped={} GPU={:.2f}ms record={:.2f}ms wait={:.2f}ms textures={} pipelines={}",frames,s.draws,s.skipped,renderer->GpuMs(),s.recordMs,s.waitMs,s.textures,s.pipelines);
+    REXLOG_INFO("HCU native LIVE frame={} draws={} skipped={} GPU={:.2f}ms record={:.2f}ms wait={:.2f}ms textures={} pipelines={} evictions={} resourceFailures={}",frames,s.draws,s.skipped,renderer->GpuMs(),s.recordMs,s.waitMs,s.textures,s.pipelines,s.evictions,s.resourceFailures);
     for(const auto& [reason,n]:renderer->TakeSkipReasons()) REXLOG_WARN("HCU native skip {}: {}",n,reason);
     renderer->TakeNotes();
   }

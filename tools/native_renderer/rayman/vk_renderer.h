@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -189,7 +190,7 @@ class Renderer {
     uint32_t draws = 0, skipped = 0, resourceFailures = 0, pipelines = 0, textures = 0;
     // This frame: what got created or re-decoded (hitch attribution), and
     // where EndFrame spent its time.
-    uint32_t newPipelines = 0, newTextures = 0, reuploads = 0;
+    uint32_t newPipelines = 0, newTextures = 0, reuploads = 0, evictions = 0;
     size_t uploadBytes = 0;
     double recordMs = 0, waitMs = 0;
   };
@@ -229,11 +230,12 @@ class Renderer {
       }
     }
     FreeFrame();
-    // Texture heap slots added while this frame's set was in flight.
-    for (; heapApplied_[cur_] < heapLog_.size(); ++heapApplied_[cur_]) {
-      auto [index, view] = heapLog_[heapApplied_[cur_]];
-      WriteHeapSlot(sets_[kTextureSet], index, view);
-    }
+    // The fence protects both this descriptor set and the images it replaced.
+    auto& slot = frames_[cur_];
+    for (auto [index, view] : slot.heapWrites) WriteHeapSlot(slot.textureSet, index, view);
+    slot.heapWrites.clear();
+    for (auto& image : slot.retiredImages) DestroyImage(image);
+    slot.retiredImages.clear();
     for(; samplerApplied_[cur_]<samplers_.size();++samplerApplied_[cur_])
       WriteSamplerSlot(uint32_t(samplerApplied_[cur_]));
     constants_.used = vertices_.used = indices_.used = staging_.used = 0;
@@ -1060,7 +1062,7 @@ class Renderer {
     uint64_t key = uint64_t(t.base) << 32 | t.width << 16 | t.height;
     auto it = resolved_.find(key);
     if (it != resolved_.end()) return &it->second;
-    if (textureCount_ >= kMaxTextures) return nullptr;
+    if (!HasTextureSlot()) return nullptr;
     Resolved& r = resolved_[key];
     r.width = t.width, r.height = t.height;
     bool depth=t.format==0x16;
@@ -1080,10 +1082,8 @@ class Renderer {
     if(depth) {VkClearDepthStencilValue clear{1.f,0};vkCmdClearDepthStencilImage(uploads_,r.image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&clear,1,&range);}
     else vkCmdClearColorImage(uploads_, r.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
     Barrier(uploads_, r.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,1,aspect);
-    r.index = int(textureCount_++);
+    r.index = AddHeapSlot(r.image.view);
     resolvedByBase_[t.base] = &r;
-    AddHeapSlot(uint32_t(r.index), r.image.view);
-    stats_.textures = textureCount_;
     return &r;
   }
 
@@ -1338,13 +1338,34 @@ class Renderer {
     sets_[kSamplerSet]=f.samplerSet;
   }
 
-  // A new texture heap slot: written to the current frame's set now, and to
-  // the other frames' sets when they come around (not while the GPU may be
-  // reading them).
-  void AddHeapSlot(uint32_t index, VkImageView view) {
-    heapLog_.push_back({index, view});
+  // Only decoded textures participate in LRU. Resolve targets and textures
+  // already referenced by this frame's recorded draws must keep their slots.
+  bool HasTextureSlot() {
+    if (textureCount_ < kMaxTextures ||
+        (!textureLru_.empty() && textures_.at(textureLru_.front()).checkedFrame != frame_)) return true;
+    ++stats_.resourceFailures;
+    ++skipReasons_["texture heap full: all slots in use"];
+    return false;
+  }
+
+  int AddHeapSlot(VkImageView view) {
+    uint32_t index;
+    if (textureCount_ < kMaxTextures) {
+      index = textureCount_++;
+      stats_.textures = textureCount_;
+    } else {
+      auto victim = textures_.find(textureLru_.front());
+      index = uint32_t(victim->second.index);
+      // The previous submission is the last one that can see the old view.
+      frames_[(cur_ + kFrames - 1) % kFrames].retiredImages.push_back(victim->second.image);
+      textureLru_.pop_front();
+      textures_.erase(victim);
+      ++stats_.evictions;
+    }
     WriteHeapSlot(sets_[kTextureSet], index, view);
-    heapApplied_[cur_] = heapLog_.size();
+    for (uint32_t i = 0; i < kFrames; ++i)
+      if (i != cur_) frames_[i].heapWrites.emplace_back(index, view);
+    return int(index);
   }
   void WriteHeapSlot(VkDescriptorSet set, uint32_t index, VkImageView view) {
     VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1388,6 +1409,7 @@ class Renderer {
   struct TextureEntry {
     int index = -1;
     Image image;
+    std::list<uint64_t>::iterator lru;
     uint32_t span = 0;
     uint64_t signature = 0;
     uint64_t checkedFrame = 0;
@@ -1453,10 +1475,10 @@ class Renderer {
     auto it = textures_.find(key);
     if (it != textures_.end()) {
       TextureEntry& e = it->second;
-      if (e.index < 0) return -1;
       // Content changes are checked once per frame, not on every draw that
       // samples the texture (movie planes change between frames).
       if (e.checkedFrame == frame_) return e.index;
+      textureLru_.splice(textureLru_.end(), textureLru_, e.lru);
       e.checkedFrame = frame_;
       uint64_t signature = Signature(t.base, e.span);
       if (signature != e.signature && Upload(e.image, t, false)) e.signature = signature;
@@ -1473,15 +1495,16 @@ class Renderer {
         ++notes_[note];
       }
     }
-    TextureEntry& e = textures_[key];
-    if (!xenos::Supported(t.format) || textureCount_ >= kMaxTextures) {
+    if (!xenos::Supported(t.format)) {
       ++stats_.resourceFailures;
       char reason[128];
-      std::snprintf(reason, sizeof(reason), "texture format 0x%02X (%ux%u) unsupported or heap full",
+      std::snprintf(reason, sizeof(reason), "texture format 0x%02X (%ux%u) unsupported",
                     t.format, t.width, t.height);
       ++skipReasons_[reason];
       return -1;
     }
+    if (!HasTextureSlot()) return -1;
+    TextureEntry& e = textures_[key];
     // k_8 stays one channel: R8 read through an RRRR swizzle, the same values
     // as the four replicated channels at a quarter of the bytes.
     bool r8 = xenos::DecodedBytesPerTexel(t.format) == 1;
@@ -1505,9 +1528,8 @@ class Renderer {
       e.span = ((std::max(t.pitch / (block ? 4 : 1), bw) + 31) & ~31u) * ((bh + 31) & ~31u) * blockBytes;
     e.signature = Signature(t.base, e.span);
     e.checkedFrame = frame_;
-    e.index = int(textureCount_++);
-    AddHeapSlot(uint32_t(e.index), e.image.view);
-    stats_.textures = textureCount_;
+    e.index = AddHeapSlot(e.image.view);
+    e.lru = textureLru_.insert(textureLru_.end(), key);
     return e.index;
   }
 
@@ -1745,6 +1767,8 @@ class Renderer {
     VkCommandBuffer cmd = VK_NULL_HANDLE, uploads = VK_NULL_HANDLE;
     VkDescriptorSet textureSet = VK_NULL_HANDLE, constantSet = VK_NULL_HANDLE;
     VkDescriptorSet samplerSet=VK_NULL_HANDLE;
+    std::vector<std::pair<uint32_t, VkImageView>> heapWrites;
+    std::vector<Image> retiredImages;
   };
   Frame frames_[kFrames];
   std::vector<VkSampler> samplers_;
@@ -1752,8 +1776,6 @@ class Renderer {
   size_t samplerApplied_[kFrames]{};
   uint32_t cur_ = 0;
   bool pending_[kFrames] = {};                         // submitted, fence not waited yet
-  std::vector<std::pair<uint32_t, VkImageView>> heapLog_;  // texture heap slots, in order
-  size_t heapApplied_[kFrames] = {};                   // heapLog_ entries in each frame's set
   VkFence fence_ = VK_NULL_HANDLE;
   VkSemaphore acquired_ = VK_NULL_HANDLE, rendered_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE, uploads_ = VK_NULL_HANDLE;
@@ -1768,6 +1790,7 @@ class Renderer {
   std::unordered_map<uint64_t, Resolved> resolved_;
   std::unordered_map<uint32_t, Resolved*> resolvedByBase_;
   std::unordered_map<uint64_t, TextureEntry> textures_;
+  std::list<uint64_t> textureLru_;
   uint32_t textureCount_ = 0;
   std::unordered_map<uint64_t, VkShaderModule> modules_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> inputs_;
