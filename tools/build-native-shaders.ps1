@@ -1,6 +1,6 @@
 param(
     [switch]$AllContainers,
-    [string[]]$Reports = @('build/device-tests/frame-451.json'),
+    [string[]]$Reports = @(),
     [string]$Translator = 'D:/Port/MagnaCartaIIPort/out/renut/host/XenosRecomp.exe',
     [string]$Common = 'D:/Port/MagnaCartaIIPort/third_party/renut-deps/app/thirdparty/reblue-XenosRecomp/XenosRecomp/shader_common.h',
     [string]$Dxc = 'D:/Port/AliceMadnessReturnsPort/out/renut/dxc/bin/x64/dxc.exe'
@@ -10,8 +10,12 @@ $repo = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $repo 'build/native/shaders'
 New-Item -ItemType Directory -Path "$work/hlsl","$work/spirv" -Force | Out-Null
 $names = @()
-if ($AllContainers) {
+if ($AllContainers -or !$Reports.Count) {
     $names = @(Get-ChildItem "$work/containers" -Filter '*.bin' -File | ForEach-Object BaseName)
+    if (!$names.Count) { throw 'No captured shader containers in build/native/shaders/containers' }
+    foreach ($movie in '9D7D9F03C1801F8D_vs','247180442A9D01BC_ps') {
+        if ($movie -notin $names) { Write-Warning "Missing Opening.wmv shader $movie; capture the title movie and import its containers." }
+    }
 }
 foreach ($report in $Reports) {
     $data = Get-Content $report -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -26,6 +30,9 @@ foreach ($name in ($names | Sort-Object -Unique)) {
     $log = "$work/hlsl/$name.log"
     $arguments = @("$work/containers/$name.bin", "$work/hlsl/$name.hlsl", $Common)
     $start = [System.Diagnostics.ProcessStartInfo]::new($Translator)
+    # HCU uploads the guest shadow, not Renut's separate shader literal bank.
+    # In particular the WMV conversion coefficients in PS c253..255 must be inline.
+    $start.Environment['BANJO_RENUT_LITERALS_CBUF'] = '0'
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true

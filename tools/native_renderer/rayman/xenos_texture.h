@@ -141,6 +141,12 @@ inline bool DecodeTextureTo(const MemoryReader& memory, const TextureFetch& t, u
                           : ((bh - 1) * pitch + bw) * blockBytes;
   const uint8_t* src = memory(t.base, span);
   if (!src) return false;
+  if (t.format == 0x02 && !t.tiled && !t.endian) {
+    // Linear WMV planes: leave row padding in guest memory.
+    for (uint32_t y = 0; y < bh; ++y)
+      std::memcpy(out + size_t(y) * bw, src + size_t(y) * pitch, bw);
+    return true;
+  }
   // Within a run of 8 blocks in x (x & ~7 fixed), the tiled offset is the
   // run's offset plus a delta that depends on x & 7 only: the address bits x
   // feeds there don't overlap the ones y feeds.

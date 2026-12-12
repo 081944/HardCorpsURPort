@@ -150,6 +150,12 @@ void SaveFetches(const uint8_t* state, bool vertices = true) {
     if ((d0 & 3) != 2) continue;
     uint32_t width = (d2 & 0x1FFF) + 1, height = ((d2 >> 13) & 0x1FFF) + 1;
     uint32_t format = d1 & 63;
+    if (format == 2 && !(d0 >> 31)) {
+      // WMV chroma is 640 pixels wide but each row occupies 768 bytes.
+      uint32_t pitch = std::max(((d0 >> 22) & 511) * 32, (width + 31) & ~31u);
+      SaveMemory(d1 & 0xFFFFF000, (height - 1) * pitch + width);
+      continue;
+    }
     // Conservative base-level size, rounded to complete Xenos 32x32-block tiles.
     // Unsupported dimensions/formats remain in state for explicit coverage checks.
     uint32_t block = format == 18 ? 8 : (format == 19 || format == 20) ? 16 :

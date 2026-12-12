@@ -507,6 +507,15 @@ class Renderer {
     std::memcpy(shared+552,&alphaReference,4);
     float viewport[4];GameViewport(d.state,viewport);
     std::memcpy(shared+1328,viewport+2,8);
+    // PA_CL_VTE_CNTL: with both XY scales and offsets disabled the VS
+    // already outputs guest pixels (the WMV quad), not clip coordinates.
+    if ((xenos::BE32(d.state + (0x294C - kStateBegin)) & 0xF) == 0) {
+      const float scale[] = {1.f, 1.f}, offset[] = {-viewport[0], -viewport[1]};
+      const uint32_t screenSpace = 1;
+      std::memcpy(shared + 544, offset, sizeof(offset));
+      std::memcpy(shared + 568, scale, sizeof(scale));
+      std::memcpy(shared + 968, &screenSpace, sizeof(screenSpace));
+    }
     float one=1.f;std::memcpy(shared+1336,&one,4);
     uint32_t maxFloat=0x7f7fffff;std::memcpy(shared+1340,&maxFloat,4);
     r.shared = uint32_t(sharedAt);
@@ -1499,7 +1508,10 @@ class Renderer {
     bool block = t.format == 0x12 || t.format == 0x13 || t.format == 0x14;
     uint32_t blockBytes = t.format == 0x12 ? 8 : block ? 16 : t.format == 0x06 ? 4 : 1;
     uint32_t bw = block ? (t.width + 3) / 4 : t.width, bh = block ? (t.height + 3) / 4 : t.height;
-    e.span = ((std::max(t.pitch / (block ? 4 : 1), bw) + 31) & ~31u) * ((bh + 31) & ~31u) * blockBytes;
+    if (!t.tiled)
+      e.span = ((bh - 1) * std::max(t.pitch / (block ? 4 : 1), (bw + 31) & ~31u) + bw) * blockBytes;
+    else
+      e.span = ((std::max(t.pitch / (block ? 4 : 1), bw) + 31) & ~31u) * ((bh + 31) & ~31u) * blockBytes;
     e.signature = Signature(t.base, e.span);
     e.checkedFrame = frame_;
     e.index = int(textureCount_++);

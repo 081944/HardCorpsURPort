@@ -20,6 +20,13 @@ Games directory. Avoid pushing the directory into itself with ADB, which
 creates an extra nested `spirv` directory. Newly registered shader containers
 are written to `cache/native_renderer/containers/` for translation on the host.
 
+Let the title idle until Opening.wmv actually plays before collecting containers.
+The movie uses `9D7D9F03C1801F8D_vs` and `247180442A9D01BC_ps`; a title-only
+capture misses both. Run `tools/build-native-shaders.ps1` for the full local
+container set, or use `-Reports` for a targeted test. HCU needs inline literal
+constants, including the movie YUV coefficients, not Renut's extra UBO uploads.
+Restart the game after refreshing the cache: missing modules are cached too.
+
 The performance panel uses timestamps spanning native uploads and game
 rendering. Results are read after the existing two-frame resource fence;
 query reads add no extra GPU wait. CPU measures the guest main thread's CPU
