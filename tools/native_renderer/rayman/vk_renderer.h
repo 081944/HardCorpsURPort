@@ -45,9 +45,10 @@ class Renderer {
  public:
   struct Layout {
     uint32_t stride;
-    std::vector<VkVertexInputAttributeDescription> attributes;  // binding 0
+    std::vector<VkVertexInputAttributeDescription> attributes;  // 0: mesh, 1: constant attributes
     std::vector<uint32_t> byteOrderedOffsets;  // 4-byte attributes kept in memory byte order
     uint64_t signature = 0;
+    bool defaultNormal = false;
   };
   struct Recorded {
     VkPipeline pipeline;
@@ -210,6 +211,7 @@ class Renderer {
     lastVS_.bytes = lastPS_.bytes = 0;
     sharedValid_ = false;
     stats_.draws = stats_.skipped = 0;
+    defaultNormals_ = 0;
     mergedDraws_ = 0;
     stats_.resourceFailures = 0;
     presentTargetKnown_ = false;
@@ -253,6 +255,11 @@ class Renderer {
     for(; samplerApplied_[cur_]<samplers_.size();++samplerApplied_[cur_])
       WriteSamplerSlot(uint32_t(samplerApplied_[cur_]));
     constants_.used = vertices_.used = indices_.used = staging_.used = 0;
+    // Binding 1 has stride zero. Keep one valid unit normal at offset 0 of
+    // each frame's vertex arena, outside the space used for mesh uploads.
+    constexpr float fallback[] = {0.f, 0.f, 1.f, 0.f};
+    std::memcpy(vertices_.map, fallback, sizeof(fallback));
+    vertices_.used = sizeof(fallback);
     ++frame_;
     cmd_ = AllocCommandBuffer();
     uploads_ = AllocCommandBuffer();
@@ -350,7 +357,9 @@ class Renderer {
     if (!layout) {
       std::string in;
       for (uint32_t l : inputs_[d.vs]) in += (in.empty() ? "" : ",") + std::to_string(l);
-      Skip("vertex layout " + Hex(d.vs) + " inputs (" + in + "): " + missing);
+      Skip("vertex layout " + Hex(d.vs) + " inputs (" + in + "): " + missing +
+           " PS=" + Hex(d.ps) + " stride=" + std::to_string(stride) +
+           " prim=" + std::to_string(prim) + " decl=" + Hex(d.layoutHash));
       return;
     }
     // The vertices (source and size) and the vertex indices the primitive uses.
@@ -439,6 +448,7 @@ class Renderer {
     auto* out = reinterpret_cast<uint32_t*>(indices_.map + r.indexOffset);
     for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo + bias;
     ++stats_.draws;
+    if (layout->defaultNormal) ++defaultNormals_;
     if (batch) {
       batch->indexCount += r.indexCount;
       ++mergedDraws_;
@@ -671,6 +681,8 @@ class Renderer {
     // All draws use the same uint32 index arena. Dynamic state remains valid
     // across render passes because every pipeline declares the same states.
     vkCmdBindIndexBuffer(cmd_, indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
+    const VkDeviceSize constantOffset = 0;
+    vkCmdBindVertexBuffers(cmd_, 1, 1, &vertices_.buffer, &constantOffset);
     const Recorded* previous = nullptr;
     Target* current = nullptr;
     auto endPass = [&] {
@@ -880,9 +892,9 @@ class Renderer {
     stats_.recordMs = ms(recordStart, presentedAt);
     if (sample && log) {
       char msg[224];
-      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u powerSaving=%u merged=%u",
+      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u powerSaving=%u merged=%u defaultNormals=%u",
                     (unsigned long long)frame_, ms(recordStart, acquiredAt), ms(acquiredAt, recordedAt),
-                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines, unsigned(powerSaving_), mergedDraws_);
+                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines, unsigned(powerSaving_), mergedDraws_, defaultNormals_);
       log(msg);
     }
     // No wait here: the next BeginFrame uses the other frame's resources and
@@ -1796,6 +1808,8 @@ class Renderer {
     if (layoutSource_ && draw) {
       auto layout = layoutSource_(*draw,stride);
       layout.signature=draw->layoutHash;
+      layout.defaultNormal = std::any_of(layout.attributes.begin(), layout.attributes.end(),
+                                         [](const auto& a) { return a.binding == 1 && a.location == 5; });
       for(uint32_t location:it->second) {
         auto match=std::find_if(layout.attributes.begin(),layout.attributes.end(),[&](const auto& a){return a.location==location;});
         if(match==layout.attributes.end()) { *missing="declaration missing location "+std::to_string(location); return nullptr; }
@@ -1903,10 +1917,13 @@ class Renderer {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vsm, "main"};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, psm, "main"};
-    VkVertexInputBindingDescription bind{0, layout.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputBindingDescription bindings[] = {
+        {0, layout.stride, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 0, VK_VERTEX_INPUT_RATE_VERTEX}};
+    const bool usesDefaults = std::any_of(layout.attributes.begin(), layout.attributes.end(),
+                                         [](const auto& a) { return a.binding == 1; });
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 1;
-    vi.pVertexBindingDescriptions = &bind;
+    vi.vertexBindingDescriptionCount = usesDefaults ? 2 : 1;
+    vi.pVertexBindingDescriptions = bindings;
     vi.vertexAttributeDescriptionCount = uint32_t(layout.attributes.size());
     vi.pVertexAttributeDescriptions = layout.attributes.data();
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1996,7 +2013,7 @@ class Renderer {
   uint32_t renderHeight_ = 0;
   bool smoothSprites_ = false;
   bool powerSaving_ = false;
-  uint32_t mergedDraws_ = 0;
+  uint32_t mergedDraws_ = 0, defaultNormals_ = 0;
   bool reportedSceneSize_ = false;
   VkExtent2D extent_{};
   bool ready_ = false;
