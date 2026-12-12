@@ -60,22 +60,28 @@ void Initialize(rex::memory::Memory* memory) {
   renderer=std::move(candidate);
   REXLOG_INFO("HCU native Vulkan LIVE ready {}x{}; Xenos drawing disabled",width,height);
 }
+void SubmitDraw(native::DrawCall call) {
+  if (!renderer) return;
+  if (!frameOpen) {renderer->BeginFrame();frameOpen=true;}
+  uint64_t signature=0xcbf29ce484222325ull;
+  for(uint32_t k=52;k<call.declarationSize;++k)
+    if((k-52)%12!=11) signature=(signature^call.declaration[k])*0x100000001b3ull;
+  call.layoutHash=signature;
+  renderer->Draw(call);
+}
 void Submit(const uint8_t* d,uint32_t size) {
   if(!renderer || size<140) return;
   const uint32_t entry=U32(d,8),stateSize=U32(d,136),declSize=U32(d,132);
   if(stateSize!=native::kStateEnd-native::kStateBegin || 140ull+stateSize+declSize>size) return;
-  if(!frameOpen) {renderer->BeginFrame();frameOpen=true;}
   const uint8_t* state=d+140;
   if(entry<4) {
     native::DrawCall call{state,entry,U32(d,20),U32(d,24),U32(d,28),U32(d,32),U64(d,100),U64(d,108),U32(d,120),U32(d,124)};
     if(entry==2) {call.entry=1;call.startIndex=call.baseVertex;call.baseVertex=0;}
     else if(entry==3) {call.entry=0;call.startIndex=0;}
     call.declaration=d+140+stateSize;call.declarationSize=declSize;
-    uint64_t signature=0xcbf29ce484222325ull;
-    for(uint32_t k=52;k<declSize;++k) if((k-52)%12!=11) signature=(signature^call.declaration[k])*0x100000001b3ull;
-    call.layoutHash=signature;
-    renderer->Draw(call);return;
+    SubmitDraw(call);return;
   }
+  if(!frameOpen) {renderer->BeginFrame();frameOpen=true;}
   std::array<const uint8_t*,6> pointers{};std::array<uint32_t,6> lengths{};
   size_t q=140+stateSize+declSize;
   for(uint32_t k=0;k<6;++k) {

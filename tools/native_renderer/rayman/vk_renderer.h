@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../draw_call.h"
 #include "spirv_inputs.h"
 #include "spirv_patch.h"
 #include "xenos_texture.h"
@@ -38,18 +39,6 @@
 namespace native {
 
 constexpr uint32_t kStateBegin = 0x480, kStateEnd = 0x3700;  // device range the renderer reads
-
-struct DrawCall {
-  const uint8_t* state;  // device + kStateBegin .. kStateEnd, big-endian
-  uint32_t entry;        // 0 DrawIndexed, 1 Draw, 2 DrawUP
-  uint32_t primitive, baseVertex, startIndex, indexCount;
-  uint64_t vs, ps;       // XXH3 hashes of the shader containers
-  uint32_t ibWord0, ibAddress;
-  const uint8_t* upData = nullptr;  // DrawVerticesUP: the vertices (host pointer, big-endian)
-  const uint8_t* declaration = nullptr;
-  uint32_t declarationSize = 0;
-  uint64_t layoutHash = 0;
-};
 
 class Renderer {
  public:
@@ -282,7 +271,7 @@ class Renderer {
     // draws that later sample it fetch by physical address: translate, the way
     // the console maps it (0xE0000000+ views are offset by a page).
     if (t.base >= 0x20000000u) t.base = (t.base & 0x1FFFFFFFu) + (t.base >= 0xE0000000u ? 0x1000u : 0u);
-    {
+    if (!surface_) {  // Only offline replay consumes resolve diagnostics.
       char note[160];
       std::snprintf(note, sizeof(note), "resolve target %llx rect %s(%d,%d,%d,%d) -> %08X %ux%u fmt 0x%02X",
                     (unsigned long long)TargetOf(state), rect ? "" : "viewport ", rect ? rect[0] : 0, rect ? rect[1] : 0,
@@ -659,10 +648,13 @@ class Renderer {
     // The main target, letterboxed, onto the screen (or the offscreen image).
     VkImageLayout presentLayout = surface_ ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     Barrier(cmd_, present, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkClearColorValue black{{0, 0, 0, 1}};
-    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd_, present, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
     auto it = targets_.find(main);
+    // A full-screen blit replaces every pixel. Clear only for bars or no source.
+    if (it == targets_.end() || uint32_t(pw) != extent_.width || uint32_t(ph) != extent_.height) {
+      VkClearColorValue black{{0, 0, 0, 1}};
+      VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      vkCmdClearColorImage(cmd_, present, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    }
     if (it != targets_.end()) {
       Target* t = &it->second;
       Transition(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

@@ -175,24 +175,41 @@ struct Arguments {
   double f1, f2;
 };
 Arguments Args(uint32_t source, uint32_t entry, const PPCContext& ctx) {
-  return {source, entry, ctx.r3.u32,
+  Arguments args{source, entry, ctx.r3.u32,
           {ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,ctx.r8.u32,ctx.r9.u32,ctx.r10.u32},
-          {Word(ctx.r1.u32+84),Word(ctx.r1.u32+88),Word(ctx.r1.u32+92),Word(ctx.r1.u32+96),
-           Word(ctx.r1.u32+100),Word(ctx.r1.u32+104),Word(ctx.r1.u32+108),Word(ctx.r1.u32+112),Word(ctx.r1.u32+116)},
-          ctx.f1.f64, ctx.f2.f64};
+          {}, ctx.f1.f64, ctx.f2.f64};
+  if (const auto* stack = Virtual(ctx.r1.u32 + 84, sizeof(args.stack))) {
+    for (size_t i = 0; i < args.stack.size(); ++i) args.stack[i] = LoadBE32(stack, i * 4);
+  } else {
+    for (size_t i = 0; i < args.stack.size(); ++i) args.stack[i] = Word(ctx.r1.u32 + 84 + i * 4);
+  }
+  return args;
 }
 
 Bytes Snapshot(const Arguments& a) {
   ++calls[a.entry];
-  if ((!dump && !hcu::native_backend::Enabled()) || failed) return {};
+  if ((!dump || failed) && !hcu::native_backend::Enabled()) return {};
   const auto* state = Virtual(a.device + kStateBegin, kStateEnd-kStateBegin);
   if (!state) { ++rejected; return {}; }
-  const uint32_t vs = Word(a.device+kVS), ps = Word(a.device+kPS), ib = Word(a.device+kIB);
+  const uint32_t vs = LoadBE32(state,kVS-kStateBegin), ps = LoadBE32(state,kPS-kStateBegin);
+  const uint32_t ib = LoadBE32(state,kIB-kStateBegin);
   auto hashOf = [](uint32_t object) { auto it=shaders.find(object); return it==shaders.end()?0ull:it->second.hash; };
   uint64_t vh=hashOf(vs), ph=hashOf(ps);
   if (a.entry < 4 && (!vh || !ph)) ++unknown;
-  uint32_t ibFlags=ib?Word(ib):0, ibAddress=ib?Word(ib+24):0;
-  if (a.entry == 0 && ibAddress) {
+  const bool readIB = ib && (dump || a.entry == 0);
+  uint32_t ibFlags=readIB?Word(ib):0, ibAddress=readIB?Word(ib+24):0;
+  uint32_t decl=LoadBE32(state,kDecl-kStateBegin), count=decl?Word(decl+24):0;
+  uint32_t declSize=count>0&&count<=64?52+count*12:0;
+  auto* declData=declSize?Virtual(decl,declSize):nullptr;
+  if(!declData) declSize=0;
+  // Draw consumes the borrowed state synchronously. UP must retain its Begin
+  // snapshot until the guest has filled the returned vertex/index buffers.
+  if (!dump && a.entry < 2) {
+    hcu::native_backend::SubmitDraw({state, a.entry, a.regs[1], a.regs[2], a.regs[3], a.regs[4],
+                                     vh, ph, ibFlags, ibAddress, nullptr, declData, declSize});
+    return {};
+  }
+  if (dump && a.entry == 0 && ibAddress) {
     uint32_t size=(ibFlags&0x80000000)?4:2;
     uint64_t start=uint64_t(Physical(ibAddress))+uint64_t(a.regs[3])*size;
     uint64_t bytes=uint64_t(a.regs[4])*size;
@@ -200,22 +217,20 @@ Bytes Snapshot(const Arguments& a) {
   }
   if (dump && a.entry < 4) SaveFetches(state,a.entry<2);
   Bytes data;
+  data.reserve(140 + kStateEnd - kStateBegin + declSize + 6 * 68);
   Put(data, uint32_t(0)); Put(data,a.source); Put(data,a.entry); Put(data,a.device);
   for(auto r:a.regs) Put(data,r);
   for(auto r:a.stack) Put(data,r);
   Put(data,a.f1); Put(data,a.f2); Put(data,vh); Put(data,ph);
   Put(data,ib); Put(data,ibFlags); Put(data,ibAddress);
-  uint32_t decl=Word(a.device+kDecl), count=decl?Word(decl+24):0;
-  uint32_t declSize=count>0&&count<=64?52+count*12:0;
-  auto* declData=declSize?Virtual(decl,declSize):nullptr;
-  if(!declData) declSize=0;
   Put(data,decl); Put(data,declSize); Put(data,kStateEnd-kStateBegin);
   Append(data,state,kStateEnd-kStateBegin);
   if(declSize) Append(data,declData,declSize);
   // Clear/resolve pointer arguments copied before the guest mutates them.
   // UP wrappers are mapped separately; raw arguments and begin/end are retained.
   for(uint32_t r=2;r<8;++r) {
-    auto* p=Virtual(a.regs[r],64);
+    const bool needed = dump || ((a.entry==4 || a.entry==5) && r<=3);
+    auto* p=needed?Virtual(a.regs[r],64):nullptr;
     Put(data,uint32_t(p?64:0));
     if(p) Append(data,p,64);
   }
@@ -255,7 +270,7 @@ void Record(const Arguments& a) {
 }
 void BeginDeferred(const Arguments& a, uint32_t vertices, uint32_t indices) {
   std::lock_guard lock(mutex);
-  if((!dump && !hcu::native_backend::Enabled()) || failed) return;
+  if((!dump || failed) && !hcu::native_backend::Enabled()) return;
   uint32_t count=a.entry==2?a.regs[2]:a.regs[3];
   uint32_t stride=a.entry==2?a.regs[3]:a.regs[6];
   uint64_t vertexBytes=uint64_t(count)*stride;
