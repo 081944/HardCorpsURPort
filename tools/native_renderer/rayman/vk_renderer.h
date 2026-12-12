@@ -206,6 +206,9 @@ class Renderer {
   // GPU may still be drawing the previous frame; only the frame that used
   // these resources last (kFrames ago) is waited for.
   void BeginFrame() {
+    // Dynamic offsets belong to this frame's buffer only.
+    lastVS_.bytes = lastPS_.bytes = 0;
+    sharedValid_ = false;
     stats_.draws = stats_.skipped = 0;
     stats_.resourceFailures = 0;
     presentTargetKnown_ = false;
@@ -318,6 +321,7 @@ class Renderer {
         reportedSceneSize_ = true;
       }
     }
+    sharedValid_ = false;  // A guest address can now refer to a different descriptor.
     op.resolved = ResolvedFor(t);
     if (op.resolved) frameOps_.push_back(op);
   }
@@ -494,13 +498,36 @@ class Renderer {
     return at;
   }
 
+  // Guest state is overwritten between draws. Keep the last inputs in CPU
+  // memory instead of reading back from the mapped upload heap.
+  struct ConstantCache {
+    uint8_t data[4096];
+    uint32_t bytes = 0, offset = 0;
+  } lastVS_, lastPS_;
+  struct SharedInputs {
+    uint8_t fetch[32 * 24], booleans[32], alphaAndViewport[20], control[4], vte[4];
+  } lastShared_;
+  bool sharedValid_ = false;
+  uint32_t sharedOffset_ = 0;
+
   void FillConstants(const DrawCall& d, Recorded& r) {
     auto bytes = [this](uint64_t key) {
       auto it = constantBytes_.find(key);
       return it != constantBytes_.end() ? it->second : 4096u;
     };
-    r.vsConst = CopyConstants(d.state + (0x780 - kStateBegin), bytes(d.vs ^ 0x8000000000000000ull));
-    r.psConst = CopyConstants(d.state + (0x1780 - kStateBegin), bytes(d.ps));
+    r.vsConst = CopyConstants(lastVS_, d.state + (0x780 - kStateBegin), bytes(d.vs ^ 0x8000000000000000ull));
+    r.psConst = CopyConstants(lastPS_, d.state + (0x1780 - kStateBegin), bytes(d.ps));
+    SharedInputs inputs;
+    std::memcpy(inputs.fetch, d.state, sizeof(inputs.fetch));
+    std::memcpy(inputs.booleans, d.state + (0x2780 - kStateBegin), sizeof(inputs.booleans));
+    std::memcpy(inputs.alphaAndViewport, d.state + (0x2904 - kStateBegin), sizeof(inputs.alphaAndViewport));
+    std::memcpy(inputs.control, d.state + (0x293C - kStateBegin), 4);
+    std::memcpy(inputs.vte, d.state + (0x294C - kStateBegin), 4);
+    if (sharedValid_ && std::memcmp(&inputs, &lastShared_, sizeof(inputs)) == 0) {
+      r.shared = sharedOffset_;
+      return;
+    }
+    const auto failures = stats_.resourceFailures;
     size_t sharedAt = constants_.Alloc(1360, 256);
     uint8_t* shared = constants_.map + sharedAt;
     std::memset(shared, 0, 1360);
@@ -533,7 +560,9 @@ class Renderer {
     }
     float one=1.f;std::memcpy(shared+1336,&one,4);
     uint32_t maxFloat=0x7f7fffff;std::memcpy(shared+1340,&maxFloat,4);
-    r.shared = uint32_t(sharedAt);
+    r.shared = sharedOffset_ = uint32_t(sharedAt);
+    lastShared_ = inputs;
+    sharedValid_ = stats_.resourceFailures == failures;
   }
 
   // Submits the frame. Presents to the window, or reads back RGBA8 into `readback`.
@@ -626,15 +655,28 @@ class Renderer {
         Target* src = use(op.target);
         if(op.depthResolve) {
           constexpr auto aspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
-          Barrier(cmd_,src->depth.image,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,1,aspects);
-          Barrier(cmd_,op.resolved->image.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,aspects);
-          VkImageBlit blit{};blit.srcSubresource=blit.dstSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
-          blit.srcOffsets[0]={int32_t(op.rect[0]*sx),int32_t(op.rect[1]*sy),0};
-          blit.srcOffsets[1]={std::min(int32_t(op.rect[2]*sx+.5f),int32_t(src->active.width)),std::min(int32_t(op.rect[3]*sy+.5f),int32_t(src->active.height)),1};
-          blit.dstOffsets[1]={int32_t(op.resolved->width),int32_t(op.resolved->height),1};
-          vkCmdBlitImage(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,op.resolved->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
-          Barrier(cmd_,src->depth.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,1,aspects);
-          Barrier(cmd_,op.resolved->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,1,aspects);
+          VkImage dst = op.resolved->image.image;
+          Barrier(cmd_, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, aspects);
+          // A full depth clear followed immediately by a resolve contains
+          // only one value. Preserve the source clear and destination stencil.
+          const Op* prev = i ? &frameOps_[i - 1] : nullptr;
+          if (prev && prev->kind == Op::kClear && prev->target == op.target && (prev->clearFlags & 2)) {
+            VkClearDepthStencilValue value{prev->clearDepth, 0};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            vkCmdClearDepthStencilImage(cmd_, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+          } else {
+            Barrier(cmd_, src->depth.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, aspects);
+            VkImageBlit blit{};
+            blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            blit.srcOffsets[0] = {int32_t(op.rect[0] * sx), int32_t(op.rect[1] * sy), 0};
+            blit.srcOffsets[1] = {std::min(int32_t(op.rect[2] * sx + .5f), int32_t(src->active.width)),
+                                  std::min(int32_t(op.rect[3] * sy + .5f), int32_t(src->active.height)), 1};
+            blit.dstOffsets[1] = {int32_t(op.resolved->width), int32_t(op.resolved->height), 1};
+            vkCmdBlitImage(cmd_, src->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+            Barrier(cmd_, src->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1, aspects);
+          }
+          Barrier(cmd_, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1, aspects);
           if (split && &op == lastDepth) mark();
           continue;
         }
@@ -646,7 +688,17 @@ class Renderer {
         blit.srcOffsets[1] = {std::min(int32_t(op.rect[2] * sx + 0.5f), int32_t(src->active.width)),
                               std::min(int32_t(op.rect[3] * sy + 0.5f), int32_t(src->active.height)), 1};
         blit.dstOffsets[1] = {int32_t(op.resolved->width), int32_t(op.resolved->height), 1};
-        if (blit.srcOffsets[1].x > blit.srcOffsets[0].x && blit.srcOffsets[1].y > blit.srcOffsets[0].y)
+        // Color targets and their resolved copies are both RGBA8. At the
+        // selected scene resolution this transfer is usually one-to-one.
+        const int32_t w = blit.srcOffsets[1].x - blit.srcOffsets[0].x;
+        const int32_t h = blit.srcOffsets[1].y - blit.srcOffsets[0].y;
+        if (w == blit.dstOffsets[1].x && h == blit.dstOffsets[1].y &&
+            blit.srcOffsets[0].x >= 0 && blit.srcOffsets[0].y >= 0) {
+          VkImageCopy copy{blit.srcSubresource, blit.srcOffsets[0], blit.dstSubresource, {},
+                           {uint32_t(w), uint32_t(h), 1}};
+          vkCmdCopyImage(cmd_, src->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, op.resolved->image.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        } else if (w > 0 && h > 0)
           vkCmdBlitImage(cmd_, src->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, op.resolved->image.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
         Barrier(cmd_, op.resolved->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -698,10 +750,12 @@ class Renderer {
         if (frontChanged) stencilMasks(VK_STENCIL_FACE_FRONT_BIT, r.stencilFront);
         if (backChanged) stencilMasks(VK_STENCIL_FACE_BACK_BIT, r.stencilBack);
       }
+      if (!previous || previous->vsConst != r.vsConst || previous->psConst != r.psConst || previous->shared != r.shared) {
+        uint32_t offsets[3] = {r.vsConst, r.psConst, r.shared};
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, kConstantSet, 1,
+                                &sets_[kConstantSet], 3, offsets);
+      }
       previous = &r;
-      uint32_t offsets[3] = {r.vsConst, r.psConst, r.shared};
-      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, kConstantSet, 1,
-                              &sets_[kConstantSet], 3, offsets);
       VkDeviceSize vo = r.vertexOffset;
       vkCmdBindVertexBuffers(cmd_, 0, 1, &vertices_.buffer, &vo);
       vkCmdDrawIndexed(cmd_, r.indexCount, 1, uint32_t(r.indexOffset / sizeof(uint32_t)), 0, 0);
@@ -1487,8 +1541,13 @@ class Renderer {
 
   // Byte-swaps the first `bytes` of a 4 KB constant block (the registers the
   // shader reads); the descriptor's range stays 4 KB, the rest is never read.
-  uint32_t CopyConstants(const uint8_t* src, uint32_t bytes) {
-    size_t at = constants_.Alloc(std::max(bytes, 16u), 256);
+  uint32_t CopyConstants(ConstantCache& cache, const uint8_t* src, uint32_t bytes) {
+    if (!bytes) return 0;  // No UBO access in this shader.
+    if (bytes == cache.bytes && std::memcmp(cache.data, src, bytes) == 0) return cache.offset;
+    size_t at = constants_.Alloc(bytes, 256);
+    std::memcpy(cache.data, src, bytes);
+    cache.bytes = bytes;
+    cache.offset = uint32_t(at);
     for (uint32_t i = 0; i < bytes; i += 4) {
       uint32_t w = xenos::BE32(src + i);
       std::memcpy(constants_.map + at + i, &w, 4);
