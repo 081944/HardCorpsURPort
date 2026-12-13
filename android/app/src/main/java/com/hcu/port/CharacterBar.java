@@ -92,6 +92,7 @@ final class CharacterBar extends LinearLayout {
         status.setText(state >= 0 ? "1P  ·  " + NAMES[state] + "    点击头像换人"
                 : state == -2 ? "正在切换角色…"
                 : state == -3 ? "角色资源未就绪，请重新进入关卡"
+                : state == -6 ? "局域网联机期间无法换人"
                 : state == -5 ? "专属动作中，请稍后换人"
                 : state == -4 ? "暂停中，继续游戏后可换人"
                 : "进入单人关卡后可换人");

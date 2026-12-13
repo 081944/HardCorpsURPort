@@ -8,6 +8,7 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include "guest_memory.h"
+#include "lan.h"
 
 REX_EXTERN(__imp__sub_824A1E00);
 REX_EXTERN(__imp__sub_824040D8);
@@ -47,7 +48,7 @@ void Reset() {
 }
 
 bool Solo(uint8_t* base, uint32_t session) {
-  return session && LoadBE32(base, session + 0x34) && !LoadBE32(base, session + 0xbc) &&
+  return !hcu::lan::Enabled() && session && LoadBE32(base, session + 0x34) && !LoadBE32(base, session + 0xbc) &&
          LoadBE32(base, session + 0x30) < kCount;
 }
 
@@ -129,7 +130,7 @@ REX_HOOK_RAW(sub_824A1E00) {
   if (ctx.r4.u32 == 1) {
     Reset();
     ready = false;
-    expanded = visible && ctx.r5.u32 == 40 * 1024 * 1024;
+    expanded = visible && !hcu::lan::Enabled() && ctx.r5.u32 == 40 * 1024 * 1024;
     if (expanded) ctx.r5.u64 = 104 * 1024 * 1024;
   }
   __imp__sub_824A1E00(ctx, base);
@@ -203,6 +204,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_CharacterBar_nativePanel(
 
 extern "C" JNIEXPORT jint JNICALL Java_com_hcu_port_CharacterBar_nativeState(
     JNIEnv*, jclass, jboolean paused) {
+  if (hcu::lan::Enabled()) {
+    request = -1;
+    return -6;
+  }
   if (paused || Now() - heartbeat > 500) {
     request = -1;
     return paused ? -4 : -1;

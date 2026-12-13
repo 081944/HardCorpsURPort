@@ -10,6 +10,7 @@
 
 #include "achievement_alias.h"
 #include "guest_memory.h"
+#include "lan.h"
 #include "marketplace_rules.h"
 
 namespace hcu::live {
@@ -82,7 +83,7 @@ using namespace hcu::live;
 // IsLive(players, index): the game's own check that a player is signed in to Xbox LIVE.
 REX_EXTERN(__imp__sub_824F45E0);
 REX_HOOK_RAW(sub_824F45E0) {
-  if (t_live_scope > 0 && ctx.r4.u32 == 0 && Active()) {
+  if ((t_live_scope > 0 || hcu::lan::Enabled()) && ctx.r4.u32 == 0 && Active()) {
     __imp__sub_824F45E0(ctx, base);
     ctx.r3.u64 = 1;
     return;

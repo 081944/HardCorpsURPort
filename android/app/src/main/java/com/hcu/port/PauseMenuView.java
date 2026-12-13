@@ -112,6 +112,7 @@ final class PauseMenuView extends FrameLayout {
                 listener::onAbxySwapChanged);
         addToggle(panel, "第二屏状态面板", "在拓展屏显示帧率曲线与运行状态", secondScreen,
                 listener::onSecondScreenChanged);
+        addAction(panel, "局域网双人 · 实验版", () -> LanDialog.show(getContext()));
         addPlaytestOptions(panel);
         addAction(panel, "继续游戏", listener::onResumeGame);
         quitLabel = addAction(panel, "退出游戏", this::requestQuit);
@@ -197,7 +198,7 @@ final class PauseMenuView extends FrameLayout {
     // Keep the normal menu compact. The header is always selectable and
     // shows the number of active cheats even when the group is collapsed.
     private void addPlaytestOptions(LinearLayout panel) {
-        LinearLayout group = createRow(panel, "金手指", "通关测试用，重启游戏后关闭");
+        LinearLayout group = createRow(panel, "金手指", "联机期间不生效，重启游戏后关闭");
         TextView status = new TextView(getContext());
         status.setTextColor(ACCENT);
         status.setTextSize(14);

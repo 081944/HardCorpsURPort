@@ -10,6 +10,7 @@
 #include <rex/hook.h>
 
 #include "guest_memory.h"
+#include "lan.h"
 
 namespace {
 constexpr uint32_t kPlayerVtable = 0x823B3688;
@@ -22,7 +23,7 @@ enum Option : uint32_t { Invincible = 1, InfiniteStock = 2, HighJump = 4 };
 std::atomic<uint32_t> options{0};
 
 bool ForPlayer(Option flag, const uint8_t* base, uint32_t object) {
-  return (options.load(std::memory_order_relaxed) & flag) && object &&
+  return (options.load(std::memory_order_relaxed) & flag) && !hcu::lan::Enabled() && object &&
          hcu::LoadBE32(base, object) == kPlayerVtable;
 }
 }  // namespace

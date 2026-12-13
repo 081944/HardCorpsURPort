@@ -78,6 +78,7 @@ public class MainActivity extends SDLActivity {
     @Override protected void onDestroy() {
         diagnostics.removeCallbacks(samplePresentation);
         diagnostics.removeCallbacks(samplePerformance);
+        LanDialog.stop();
         super.onDestroy();
     }
 }
