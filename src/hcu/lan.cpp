@@ -47,7 +47,8 @@ struct Link {
   bool connected = false, receiving = false;
   Clock::time_point last{};
   Bytes room;
-  std::deque<Bytes> inbox;
+  struct Packet { uint32_t source; Bytes bytes; };
+  std::deque<Packet> inbox;
   unsigned tx = 0, rx = 0;
   bool joinedRequest = false, joinedReply = false;
   uint32_t sessionError = 0;
@@ -116,7 +117,7 @@ struct Link {
       const uint16_t type = LoadBE16(buf, header + 6);
       if ((type == 0x804 && size != 0x58) || (type == 0x805 && size != 0x268)) return;
       trace(false, type, size);
-      inbox.emplace_back(buf + header, buf + n);
+      inbox.push_back({other(), Bytes(buf + header, buf + n)});
       ++rx;
       cv.notify_one();
     }
@@ -415,6 +416,22 @@ REX_HOOK_RAW(sub_827CB1E8) {
   auto& s = linkState;
   std::lock_guard lock(s.mutex);
   uint32_t size = ctx.r5.u32;
+  // The title registers 127.0.0.1 as its own participant (8253F498).
+  // Session events including 0850 must go back through the local receiver.
+  uint32_t dest = LoadBE32(base, ctx.r7.u32 + 4);
+  if (dest == 0x7f000001) {
+    if (!s.receiving || size > limit || s.inbox.size() >= 128) {
+      ctx.r3.u64 = UINT32_MAX;
+      return;
+    }
+    auto data = base + ctx.r4.u32;
+    s.inbox.push_back({dest, Bytes(data, data + size)});
+    s.cv.notify_one();
+    if (size >= 8 && LoadBE16(data, 6) == 0x850)
+      REXLOG_INFO("HCU LAN local lobby initialization queued");
+    ctx.r3.u64 = size;
+    return;
+  }
   bool ok = s.connected && s.send(Game, base + ctx.r4.u32, size);
   if (ok && size >= 8) s.trace(true, LoadBE16(base, ctx.r4.u32 + 6), size);
   if (ok && ++s.tx == 1) REXLOG_INFO("HCU LAN first game send {} bytes", size);
@@ -428,7 +445,7 @@ REX_HOOK_RAW(sub_827CB1B0) {
   s.cv.wait(lock, [&] { return !s.enabled || !s.receiving || !s.inbox.empty(); });
   ctx.r3.u64 = UINT32_MAX;
   if (!s.enabled || !s.receiving || s.inbox.empty()) return;
-  auto data = std::move(s.inbox.front());
+  auto [source, data] = std::move(s.inbox.front());
   s.inbox.pop_front();
   if (data.size() > ctx.r5.u32) return;
   if (ctx.r5.u32 == limit) std::memset(base + ctx.r4.u32, 0, limit);
@@ -436,7 +453,7 @@ REX_HOOK_RAW(sub_827CB1B0) {
   uint32_t from = ctx.r7.u32;
   StoreBE16(base, from, 2);
   StoreBE16(base, from + 2, 1000);
-  StoreBE32(base, from + 4, s.other());
+  StoreBE32(base, from + 4, source);
   StoreBE32(base, ctx.r8.u32, 16);
   ctx.r3.u64 = data.size();
 }
