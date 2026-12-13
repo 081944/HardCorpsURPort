@@ -211,7 +211,7 @@ class Renderer {
     lastVS_.bytes = lastPS_.bytes = 0;
     sharedValid_ = false;
     stats_.draws = stats_.skipped = 0;
-    defaultNormals_ = 0;
+    defaultNormals_ = pointDraws_ = 0;
     mergedDraws_ = 0;
     stats_.resourceFailures = 0;
     presentTargetKnown_ = false;
@@ -336,15 +336,16 @@ class Renderer {
 
   // Captures one draw: copies its vertices, indices and constants right away,
   // since the game reuses the memory after the call. Every primitive type is
-  // turned into an indexed triangle list (32-bit indices).
+  // indexed with 32-bit indices. Points keep their topology.
   void Draw(const DrawCall& d) {
     uint32_t prim = d.primitive;
-    bool known = prim == 4 || prim == 5 || prim == 6 || prim == 13;  // list, fan, strip, quad list
+    const bool points = prim == 1;
+    bool known = points || prim == 4 || prim == 5 || prim == 6 || prim == 13;  // list, fan, strip, quad list
     if (d.entry > 2 || !known || (d.entry == 0 && !d.ibAddress) || (d.entry == 2 && !d.upData)) {
       Skip("draw entry " + std::to_string(d.entry) + " primitive " + std::to_string(prim));
       return;
     }
-    VkShaderModule vsm = Module(d.vs, true), psm = Module(d.ps, false);
+    VkShaderModule vsm = Module(d.vs, true, points), psm = Module(d.ps, false);
     if (!vsm || !psm) {
       Skip(std::string("missing SPIR-V ") + Hex(!vsm ? d.vs : d.ps) + (!vsm ? "_vs" : "_ps"));
       return;
@@ -397,7 +398,8 @@ class Renderer {
       }
     }
     std::vector<uint32_t>& tris = trisScratch_;
-    Triangles(prim, src, resettable, tris);
+    if (points) tris.assign(src.begin(), src.end());
+    else Triangles(prim, src, resettable, tris);
     if (!vb || !vsize || tris.empty()) {
       ++stats_.skipped;
       return;
@@ -436,8 +438,8 @@ class Renderer {
     if (smoothSprites_ && blend == 0x07060706 && colorMask == 15)
       filter = SpriteFilterFor(d);
 #endif
-    r.pipeline = Pipeline(d.vs, d.ps, vsm, psm, *layout, blend, colorMask, depthControl, filter);
-    if (!r.pipeline) { ++stats_.skipped; return; }
+    r.pipeline = Pipeline(d.vs, d.ps, vsm, psm, *layout, blend, colorMask, depthControl, filter, points);
+    if (!r.pipeline) { Skip("pipeline VS=" + Hex(d.vs) + " PS=" + Hex(d.ps) + " prim=" + std::to_string(prim)); return; }
     r.target = TargetOf(d.state);
     GameViewport(d.state, r.viewport);
 
@@ -449,6 +451,7 @@ class Renderer {
     for (size_t i = 0; i < tris.size(); ++i) out[i] = tris[i] - lo + bias;
     ++stats_.draws;
     if (layout->defaultNormal) ++defaultNormals_;
+    if (points) ++pointDraws_;
     if (batch) {
       batch->indexCount += r.indexCount;
       ++mergedDraws_;
@@ -892,9 +895,9 @@ class Renderer {
     stats_.recordMs = ms(recordStart, presentedAt);
     if (sample && log) {
       char msg[224];
-      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u powerSaving=%u merged=%u defaultNormals=%u",
+      std::snprintf(msg, sizeof(msg), "EndFrame wall frame=%llu acquire=%.3f commands=%.3f submitPresent=%.3f ms uploadBytes=%zu newPipelines=%u powerSaving=%u merged=%u defaultNormals=%u pointDraws=%u",
                     (unsigned long long)frame_, ms(recordStart, acquiredAt), ms(acquiredAt, recordedAt),
-                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines, unsigned(powerSaving_), mergedDraws_, defaultNormals_);
+                    ms(recordedAt, presentedAt), stats_.uploadBytes, stats_.newPipelines, unsigned(powerSaving_), mergedDraws_, defaultNormals_, pointDraws_);
       log(msg);
     }
     // No wait here: the next BeginFrame uses the other frame's resources and
@@ -1747,16 +1750,21 @@ class Renderer {
     return e.index;
   }
 
-  VkShaderModule Module(uint64_t hash, bool vertex) {
+  VkShaderModule Module(uint64_t hash, bool vertex, bool points = false) {
+    auto& cache = points ? pointModules_ : modules_;
     uint64_t key = hash ^ (vertex ? 0x8000000000000000ull : 0);
-    auto it = modules_.find(key);
-    if (it != modules_.end()) return it->second;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
     std::vector<uint32_t> code = shaders_ ? shaders_(hash, vertex) : std::vector<uint32_t>{};
     VkShaderModule m = VK_NULL_HANDLE;
     if (!code.empty()) {
       VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
       ci.codeSize = code.size() * 4;
       ci.pCode = code.data();
+      if (points && !spirv::PointListVertex(code)) {
+        if (log) log("Point VS has no compatible POINTSIZE output");
+        return cache[key] = VK_NULL_HANDLE;
+      }
       if (vertex) inputs_[hash] = spirv::VertexInputLocations(code);
       // Constant bytes this shader reads (set 4 binding 0 VS / 1 PS before the patch).
       constantBytes_[key] = spirv::UniformBlockBytes(code, vertex ? 5 : 6, 0, 4096);
@@ -1765,7 +1773,7 @@ class Renderer {
       ci.pCode = code.data();
       vkCreateShaderModule(device_, &ci, nullptr, &m);
     }
-    return modules_[key] = m;
+    return cache[key] = m;
   }
 
   // UbiArt vertex structs by stride (measured from captured vertex data,
@@ -1802,7 +1810,7 @@ class Renderer {
   const Layout* LayoutFor(uint64_t vs, uint32_t stride, std::string* missing, const DrawCall* draw = nullptr) {
     auto it = inputs_.find(vs);
     if (it == inputs_.end()) return nullptr;
-    LayoutKey key{vs, draw ? draw->ps : 0, stride, draw ? draw->layoutHash : 0};
+    LayoutKey key{vs, draw ? draw->ps : 0, stride, draw ? draw->layoutHash : 0, draw && draw->primitive == 1};
     auto cached = layouts_.find(key);
     if (cached != layouts_.end()) return &cached->second;
     if (layoutSource_ && draw) {
@@ -1910,8 +1918,8 @@ class Renderer {
 
   VkPipeline Pipeline(uint64_t vs, uint64_t ps, VkShaderModule vsm, VkShaderModule psm, const Layout& layout,
                       uint32_t blend, uint32_t colorMask=15, uint32_t depthControl=0,
-                      SpriteFilter filter=SpriteFilter::None) {
-    PipelineKey key{vs, ps, blend, layout.stride, layout.signature, colorMask, depthControl, filter};
+                      SpriteFilter filter=SpriteFilter::None, bool points=false) {
+    PipelineKey key{vs, ps, blend, layout.stride, layout.signature, colorMask, depthControl, filter, points};
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1927,7 +1935,7 @@ class Renderer {
     vi.vertexAttributeDescriptionCount = uint32_t(layout.attributes.size());
     vi.pVertexAttributeDescriptions = layout.attributes.data();
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ia.topology = points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = vp.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -2013,7 +2021,7 @@ class Renderer {
   uint32_t renderHeight_ = 0;
   bool smoothSprites_ = false;
   bool powerSaving_ = false;
-  uint32_t mergedDraws_ = 0, defaultNormals_ = 0;
+  uint32_t mergedDraws_ = 0, defaultNormals_ = 0, pointDraws_ = 0;
   bool reportedSceneSize_ = false;
   VkExtent2D extent_{};
   bool ready_ = false;
@@ -2081,7 +2089,7 @@ class Renderer {
   std::unordered_map<uint64_t, TextureEntry> textures_;
   std::list<uint64_t> textureLru_;
   uint32_t textureCount_ = 0;
-  std::unordered_map<uint64_t, VkShaderModule> modules_;
+  std::unordered_map<uint64_t, VkShaderModule> modules_, pointModules_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> inputs_;
   // Cache keys (plain values: looked up on every draw).
   struct PipelineKey {
@@ -2091,24 +2099,26 @@ class Renderer {
     uint32_t colorMask;
     uint32_t depthControl;
     SpriteFilter filter;
+    bool points;
     bool operator==(const PipelineKey& o) const {
       return vs == o.vs && ps == o.ps && blend == o.blend && stride == o.stride && layoutHash == o.layoutHash &&
-             colorMask == o.colorMask && depthControl == o.depthControl && filter == o.filter;
+             colorMask == o.colorMask && depthControl == o.depthControl && filter == o.filter && points == o.points;
     }
   };
   struct LayoutKey {
     uint64_t vs, ps;
     uint32_t stride;
     uint64_t layoutHash;
-    bool operator==(const LayoutKey& o) const { return vs == o.vs && ps == o.ps && stride == o.stride && layoutHash == o.layoutHash; }
+    bool points;
+    bool operator==(const LayoutKey& o) const { return vs == o.vs && ps == o.ps && stride == o.stride && layoutHash == o.layoutHash && points == o.points; }
   };
   struct KeyHash {
     static uint64_t Mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001B3ull + (h >> 29); }
     size_t operator()(const PipelineKey& k) const {
       uint64_t hash = Mix(Mix(Mix(Mix(k.vs, k.ps), k.blend), k.stride), k.layoutHash);
-      return size_t(Mix(Mix(Mix(hash, k.colorMask), k.depthControl), uint32_t(k.filter)));
+      return size_t(Mix(Mix(Mix(hash, k.colorMask), k.depthControl), uint32_t(k.filter) * 2 + k.points));
     }
-    size_t operator()(const LayoutKey& k) const { return size_t(Mix(Mix(Mix(k.vs, k.ps), k.stride),k.layoutHash)); }
+    size_t operator()(const LayoutKey& k) const { return size_t(Mix(Mix(Mix(k.vs, k.ps), k.stride),k.layoutHash) ^ k.points); }
   };
   std::unordered_map<PipelineKey, VkPipeline, KeyHash> pipelines_;
   std::unordered_map<LayoutKey, Layout, KeyHash> layouts_;

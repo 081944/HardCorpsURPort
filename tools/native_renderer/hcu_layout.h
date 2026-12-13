@@ -53,6 +53,9 @@ native::Renderer::Layout Layout(const native::DrawCall& d,uint32_t stride) {
   };
   if (sceneVS && has(0) && !has(5))
     out.attributes.push_back({5, 1, VK_FORMAT_R32G32B32_SFLOAT, 0});
+  // Point markers in the scene and shadow passes carry XYZ and color only.
+  if (d.primitive == 1 && stride == 16 && has(0) && has(12) && !has(8))
+    out.attributes.push_back({8, 1, VK_FORMAT_R32G32_SFLOAT, 0});
   return out;
 }
 }

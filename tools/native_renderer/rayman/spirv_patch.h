@@ -44,6 +44,32 @@ inline Binding Remap(uint32_t set, uint32_t binding, uint32_t textures, uint32_t
 
 constexpr uint32_t kSets = 4;
 
+// XenosRecomp emits POINTSIZE as a scalar varying at location 26. Vulkan
+// point pipelines need BuiltIn PointSize. Only edit the point-list VS copy.
+// The device is created without largePoints, so write a one-pixel size.
+inline bool PointListVertex(std::vector<uint32_t>& code) {
+  uint32_t output = 0, floatType = 0, one = 0;
+  bool written = false;
+  for (size_t i = 5; i < code.size();) {
+    auto* w = code.data() + i;
+    uint32_t n = w[0] >> 16, op = w[0] & 65535;
+    if (!n || n > code.size() - i) return false;
+    if (op == 71 && n == 4 && w[2] == 30 && w[3] == 26) { // OpDecorate Location
+      output = w[1];
+      w[2] = 11; // BuiltIn
+      w[3] = 1;  // PointSize
+    }
+    if (op == 22 && n == 3 && w[2] == 32) floatType = w[1];
+    if (op == 43 && n == 4 && w[1] == floatType && w[3] == 0x3f800000) one = w[2];
+    if (op == 62 && n >= 3 && output && w[1] == output && one) { // OpStore
+      w[2] = one;
+      written = true;
+    }
+    i += n;
+  }
+  return written;
+}
+
 inline std::vector<uint32_t> PatchForVulkan11(const std::vector<uint32_t>& code, uint32_t textures, uint32_t samplers) {
   if (code.size() < 5 || code[0] != 0x07230203u) return code;
   enum : uint32_t {
