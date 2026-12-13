@@ -43,6 +43,7 @@ add_library(hcu SHARED hcu_main_android.cpp hcu_driver.cpp hcu_affinity.cpp rex_
     "${REPO_ROOT}/src/hcu/title_start.cpp"
     "${REPO_ROOT}/src/hcu/skip_intro.cpp"
     "${REPO_ROOT}/src/hcu/playtest.cpp"
+    "${REPO_ROOT}/src/hcu/character_switch.cpp"
     "${REPO_ROOT}/src/hcu/crt_native.cpp"
     "${REPO_ROOT}/src/hcu/gpu_fence_wait.cpp"
     "${REPO_ROOT}/src/hcu/performance.cpp"
