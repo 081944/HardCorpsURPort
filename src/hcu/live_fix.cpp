@@ -1,9 +1,11 @@
 #include "live_fix.h"
 
 #include <atomic>
+#include <bit>
 #include <utility>
 #include <vector>
 
+#include "hcu_pch.h"
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include <rex/system/kernel_state.h>
@@ -94,12 +96,114 @@ REX_HOOK_RAW(sub_824F45E0) {
 
 // Title menu: enables or greys the items that need Live. The leaderboards run on local data, so they are enabled;
 // the online items stay greyed because they also need the multiplayer privilege, which the runtime denies.
+// Title menu: hides Download Content (7) and Xbox LIVE Party (8), compacts Exit Game (9) upward,
+// and skips 7 & 8 during cursor navigation.
+namespace {
+constexpr uint32_t kTitleDescTable = 0x82C1FBD0;
+
+uint32_t GetTitleListCtrl(uint8_t* base, uint32_t title) {
+  if (!title) return 0;
+  uint32_t menu = LoadBE32(base, title + 20);
+  if (!menu) return 0;
+  return LoadBE32(base, menu + 72);
+}
+
+void HideAndCompactTitleMenu(PPCContext& ctx, uint8_t* base, uint32_t title) {
+  uint32_t listCtrl = GetTitleListCtrl(base, title);
+  if (!listCtrl || LoadBE32(base, listCtrl + 8) < 9) return;
+  uint32_t itemsVec = LoadBE32(base, listCtrl + 24);
+  uint32_t items = itemsVec ? LoadBE32(base, itemsVec) : 0;
+  if (!items) return;
+
+  for (uint32_t idx : {7u, 8u}) {
+    uint32_t item = LoadBE32(base, items + idx * 4);
+    if (!item) continue;
+    base[item + 40] = 0;
+    for (uint32_t off : {12u, 16u, 20u, 24u, 28u}) {
+      if (uint32_t node = LoadBE32(base, item + off)) base[node + 82] = 0;
+    }
+  }
+
+  uint32_t item7 = LoadBE32(base, items + 7 * 4);
+  uint32_t item9 = LoadBE32(base, items + 9 * 4);
+  if (item7 && item9) {
+    PPCContext call = ctx;
+    call.r1.u64 -= 0x100;
+    for (uint32_t off : {12u, 16u, 20u, 24u, 28u}) {
+      uint32_t n7 = LoadBE32(base, item7 + off);
+      uint32_t n9 = LoadBE32(base, item9 + off);
+      if (!n7 || !n9) continue;
+      uint32_t y7 = LoadBE32(base, n7 + 20);
+      uint32_t y9 = LoadBE32(base, n9 + 20);
+      if (y7 == y9) continue;
+      StoreBE32(base, n9 + 20, y7);
+      uint32_t vt = LoadBE32(base, n9);
+      uint32_t setPos = vt ? LoadBE32(base, vt + 12) : 0;
+      if (setPos - REX_CODE_BASE < REX_CODE_SIZE) {
+        if (auto fn = REX_LOOKUP_FUNC(base, setPos)) {
+          call.r3.u64 = n9;
+          call.f1.f64 = double(std::bit_cast<float>(LoadBE32(base, n9 + 16)));
+          call.f2.f64 = double(std::bit_cast<float>(y7));
+          call.f3.f64 = double(std::bit_cast<float>(LoadBE32(base, n9 + 24)));
+          fn(call, base);
+        }
+      }
+    }
+  }
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_82520560);
+REX_EXTERN(__imp__sub_825205E8);
+REX_EXTERN(__imp__sub_82520970);
+
+namespace hcu::live {
+uint32_t ReadTitleMenuRow(uint8_t* base, uint32_t title) {
+  uint32_t listCtrl = GetTitleListCtrl(base, title);
+  return listCtrl ? LoadBE32(base, listCtrl + 16) : 0;
+}
+
+void AfterTitleMenuUpdate(PPCContext& ctx, uint8_t* base, uint32_t title, uint32_t prevRow) {
+  uint32_t listCtrl = GetTitleListCtrl(base, title);
+  if (!listCtrl || LoadBE32(base, listCtrl + 8) < 9) return;
+  if (base[title + 49] && base[title + 50] && !base[title + 57]) {
+    const uint32_t curRow = LoadBE32(base, listCtrl + 16);
+    if (curRow == 7 || curRow == 8) {
+      uint32_t itemsVec = LoadBE32(base, listCtrl + 24);
+      uint32_t items = itemsVec ? LoadBE32(base, itemsVec) : 0;
+      if (items) {
+        const uint32_t nextRow = (prevRow == 9 || prevRow == 8) ? 6u : 9u;
+        PPCContext call = ctx;
+        call.r1.u64 -= 0x100;
+        if (uint32_t oldItem = LoadBE32(base, items + curRow * 4)) {
+          call.r3.u64 = oldItem;
+          __imp__sub_825205E8(call, base);
+        }
+        StoreBE32(base, listCtrl + 16, nextRow);
+        if (uint32_t newItem = LoadBE32(base, items + nextRow * 4)) {
+          call.r3.u64 = newItem;
+          __imp__sub_82520560(call, base);
+        }
+        if (uint32_t descCtrl = LoadBE32(base, title + 44)) {
+          call.r3.u64 = descCtrl;
+          call.r4.s64 = int8_t(base[kTitleDescTable + nextRow]);
+          __imp__sub_82520970(call, base);
+        }
+      }
+    }
+  }
+  HideAndCompactTitleMenu(ctx, base, title);
+}
+}  // namespace hcu::live
+
 REX_EXTERN(__imp__sub_824F6870);
 REX_HOOK_RAW(sub_824F6870) {
   if (Active() && ctx.r4.u32 == 0) {
     ctx.r4.u64 = 1;
   }
+  const uint32_t title = ctx.r3.u32;
   __imp__sub_824F6870(ctx, base);
+  HideAndCompactTitleMenu(ctx, base, title);
 }
 
 // Leaderboards screen update: it shows its sign-in popup while the player is not Live.

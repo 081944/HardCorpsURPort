@@ -14,6 +14,7 @@
 #include <exception>
 #include <map>
 #include "hcu_app.h"
+#include "hcu_vibration_android.h"
 #include "hcu_driver.h"
 #include "hcu_affinity.h"
 #include "performance.h"
@@ -22,6 +23,93 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hcu_port_MainActivity_nativeGetPer
     JNIEnv* env,jclass) {
   auto text=hcu::performance::PanelText();
   return env->NewStringUTF(text.c_str());
+}
+
+// The pause menu holds the guest swap thread, so the game stops between frames
+// and only the Android overlay keeps updating.
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeSetPaused(
+    JNIEnv*,jclass,jboolean paused) {
+  hcu::native_backend::SetPaused(paused!=JNI_FALSE);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeSetBackgroundPaused(
+    JNIEnv*,jclass,jboolean paused) {
+  hcu::native_backend::SetBackgroundPaused(paused!=JNI_FALSE);
+}
+
+extern "C" void hcu_android_set_local_player(uint32_t player) {
+  hcu::android::vibration::SetLocalPlayer(player);
+}
+
+extern "C" void hcu_android_on_player_damage() {
+  hcu::android::vibration::OnPlayerDamage();
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_hcu_port_MainActivity_nativeWaitVibrationEvent(
+    JNIEnv*, jclass, jint timeoutMs) {
+  return static_cast<jlong>(hcu::android::vibration::WaitEvent(timeoutMs));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeWakeVibration(
+    JNIEnv*, jclass) {
+  hcu::android::vibration::WakeWaiter();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_hcu_port_MainActivity_nativeConsumeOpenAchievements(
+    JNIEnv*, jclass) {
+  return hcu::android::ConsumeOpenAchievements() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_hcu_port_MainActivity_nativePopAchievementToast(
+    JNIEnv* env, jclass) {
+  std::string line;
+  if (!hcu::android::PopAchievementToast(line)) return nullptr;
+  return env->NewStringUTF(line.c_str());
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_com_hcu_port_AchievementsView_nativeListAchievements(
+    JNIEnv* env, jclass) {
+  const auto rows = hcu::android::ListAchievements();
+  jclass stringClass = env->FindClass("java/lang/String");
+  if (!stringClass) return nullptr;
+  jobjectArray out = env->NewObjectArray(static_cast<jsize>(rows.size()), stringClass, nullptr);
+  if (!out) return nullptr;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    std::string packed = std::to_string(r.id) + "\t" + r.label + "\t" + r.description + "\t" +
+                         std::to_string(r.gamerscore) + "\t" + (r.unlocked ? "1" : "0") + "\t" +
+                         std::to_string(r.image_id);
+    jstring js = env->NewStringUTF(packed.c_str());
+    env->SetObjectArrayElement(out, static_cast<jsize>(i), js);
+    env->DeleteLocalRef(js);
+  }
+  return out;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_hcu_port_AchievementsView_nativeGetIcon(
+    JNIEnv* env, jclass, jint imageId) {
+  const auto bytes = hcu::android::ReadAchievementIcon(static_cast<uint32_t>(imageId));
+  if (bytes.empty()) return nullptr;
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(bytes.size()));
+  if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(bytes.size()),
+                                   reinterpret_cast<const jbyte*>(bytes.data()));
+  return out;
+}
+
+// Second-screen sample: fps, frame ms, guest CPU ms, GPU ms, process CPU %,
+// guest swaps, paused flag, draws, textures, pipelines.
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_hcu_port_MainActivity_nativeGetStats(
+    JNIEnv* env,jclass) {
+  const auto sample=hcu::performance::Read();
+  uint32_t draws=0,textures=0,pipelines=0;
+  hcu::native_backend::FrameCounters(draws,textures,pipelines);
+  const jdouble values[10]={sample.fps,sample.frameMs,sample.cpuMs,sample.gpuMs,
+                            sample.processCpu,double(sample.frames),
+                            sample.paused?1.0:0.0,double(draws),double(textures),
+                            double(pipelines)};
+  jdoubleArray out=env->NewDoubleArray(10);
+  if(out) env->SetDoubleArrayRegion(out,0,10,values);
+  return out;
 }
 
 extern "C" SDLMAIN_DECLSPEC int SDLCALL SDL_main(int argc, char* argv[]) {
@@ -67,6 +155,14 @@ extern "C" SDLMAIN_DECLSPEC int SDLCALL SDL_main(int argc, char* argv[]) {
       if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
         __android_log_print(ANDROID_LOG_INFO, "HcuInput", "SDL pad=%u button=%u down=%d",
                             event->gbutton.which, event->gbutton.button, event->gbutton.down);
+      } else if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                 event->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        hcu::native_backend::SetBackgroundPaused(true);
+      } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        hcu::native_backend::SetBackgroundPaused(false);
+      } else if (event->type == SDL_EVENT_WINDOW_RESTORED ||
+                 event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        hcu::native_backend::MarkSurfaceDirty();
       }
       return true;
     }, nullptr);

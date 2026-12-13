@@ -428,3 +428,33 @@ REX_HOOK_RAW(sub_82960EA0) {
 HCU_CAPTURE_BEFORE(8256C550,4)
 HCU_CAPTURE_BEFORE(82569340,5)
 HCU_CAPTURE_BEFORE(82567F90,6)
+
+#if defined(HCU_ANIM_DIAGNOSTICS)
+// Temporary animation diagnosis: compare the upload bytes with the D3D shadow.
+REX_EXTERN(__imp__sub_8254C520);
+REX_HOOK_RAW(sub_8254C520) {
+  uint32_t device=ctx.r3.u32,first=ctx.r4.u32,count=ctx.r6.u32,source=ctx.r5.u32;
+  const auto* p=(first<9 && count>=3 && count<=256)?Virtual(source,count*16):nullptr;
+  Bytes upload=p?Bytes(p,p+count*16):Bytes{};
+  __imp__sub_8254C520(ctx,base);
+  if(!upload.empty()) {
+    const auto* shadow=Virtual(device+0x780+first*16,count*16);
+    static uint32_t samples=0;
+    if(++samples%120==1) {
+      bool same=shadow && std::memcmp(upload.data(),shadow,upload.size())==0;
+      bool articulated=count>=6 && std::memcmp(upload.data(),upload.data()+48,48)!=0;
+      REXLOG_INFO("HCU ANIM upload frame={} first={} count={} src={:08X} matches={} articulated={} words={:08X}/{:08X}/{:08X}",frame,first,count,source,same,articulated,
+        hcu::LoadBE32(upload.data(),0),hcu::LoadBE32(upload.data(),16),hcu::LoadBE32(upload.data(),32));
+    }
+  }
+}
+REX_EXTERN(__imp__sub_8255F338);
+REX_HOOK_RAW(sub_8255F338) {
+  static uint32_t samples=0;
+  if(enabled.load() && ++samples%120==1)
+    REXLOG_INFO("HCU ANIM direct frame={} first={} count={} source={:08X}",frame,ctx.r4.u32,ctx.r6.u32,ctx.r5.u32);
+  __imp__sub_8255F338(ctx,base);
+}
+#endif
+
+

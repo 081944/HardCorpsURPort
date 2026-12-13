@@ -43,6 +43,11 @@ void hcu::SetTitleStartInputSystem(rex::input::InputSystem* input_system) {
 }
 
 // sub_824F5218 is the title screen's update. It runs the "Press Start" check.
+namespace hcu::live {
+uint32_t ReadTitleMenuRow(uint8_t* base, uint32_t title);
+void AfterTitleMenuUpdate(PPCContext& ctx, uint8_t* base, uint32_t title, uint32_t prevRow);
+}
+
 REX_EXTERN(__imp__sub_824F5218);
 REX_HOOK_RAW(sub_824F5218) {
   const uint32_t title_object = ctx.r3.u32;
@@ -66,7 +71,9 @@ REX_HOOK_RAW(sub_824F5218) {
                 title_object, press_start_flag, g_start_users);
   }
   last_start_users = g_start_users;
+  const uint32_t prev_menu_row = hcu::live::ReadTitleMenuRow(base, title_object);
   __imp__sub_824F5218(ctx, base);
+  hcu::live::AfterTitleMenuUpdate(ctx, base, title_object, prev_menu_row);
   g_start_users = previous_start_users;
   g_press_start_window = previous_window;
   --g_title_update_depth;

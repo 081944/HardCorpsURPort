@@ -32,7 +32,7 @@ using namespace hcu;
 constexpr uint16_t port = 34872;
 constexpr uint32_t magic = 0x48435502;
 constexpr size_t header = 16, limit = 1024, maxRooms = 8;
-enum Kind : uint32_t { Discover = 1, Room, Game, Bye, Ping, Pong };
+enum Kind : uint32_t { Discover = 1, Room, Game, Bye, Ping, Pong, Sync };
 constexpr uint32_t localHost = 0x0a000001, localGuest = 0x0a000002;
 bool Private(uint32_t ip) {
   return (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8;
@@ -62,6 +62,7 @@ struct Link {
   std::deque<Offer> offers;
   struct Packet { uint32_t source; Bytes bytes; };
   std::deque<Packet> inbox;
+  std::deque<hcu::lan::SyncEvent> syncInbox;
   unsigned tx = 0, rx = 0;
   bool joinedRequest = false, joinedReply = false;
 
@@ -99,6 +100,7 @@ struct Link {
     tx = rx = 0;
     // Local session notifications must survive remote leaves and searches.
     std::erase_if(inbox, [](const Packet& p) { return p.source != 0x7f000001; });
+    syncInbox.clear();
   }
   void resetSession() {
     disconnect(true);
@@ -192,6 +194,17 @@ struct Link {
       cv.notify_one();
       return;
     }
+    if (kind == Sync && size == 8 && connected && ip == peer.sin_addr.s_addr && token == cookie) {
+      last = Clock::now();
+      hcu::lan::SyncEvent ev;
+      ev.seq = LoadBE32(data, 0);
+      ev.slot = data[4];
+      ev.op = data[5];
+      ev.char_idx = data[6];
+      ev.color_idx = data[7];
+      if (syncInbox.size() < 32) syncInbox.push_back(ev);
+      return;
+    }
     if (!connected || ip != peer.sin_addr.s_addr || token != cookie || size) return;
     if (kind == Bye) disconnect(false);
     else if ((host && kind == Ping) || (!host && kind == Pong)) {
@@ -258,6 +271,38 @@ Link& linkState = *new Link;
 }  // namespace
 
 bool hcu::lan::Enabled() { return linkState.enabled.load(std::memory_order_relaxed); }
+
+bool hcu::lan::IsHost() { return linkState.host.load(std::memory_order_relaxed); }
+
+bool hcu::lan::Connected() {
+  std::lock_guard lock(linkState.mutex);
+  return linkState.enabled && linkState.connected;
+}
+
+bool hcu::lan::SendSync(const SyncEvent& ev) {
+  std::lock_guard lock(linkState.mutex);
+  if (!linkState.enabled || !linkState.connected) return false;
+  uint8_t payload[8]{};
+  StoreBE32(payload, 0, ev.seq);
+  payload[4] = ev.slot;
+  payload[5] = ev.op;
+  payload[6] = ev.char_idx;
+  payload[7] = ev.color_idx;
+  return linkState.transmit(linkState.peer, Sync, linkState.code, linkState.cookie, payload, sizeof(payload));
+}
+
+bool hcu::lan::PollSync(SyncEvent& out) {
+  std::lock_guard lock(linkState.mutex);
+  if (linkState.syncInbox.empty()) return false;
+  out = linkState.syncInbox.front();
+  linkState.syncInbox.pop_front();
+  return true;
+}
+
+void hcu::lan::ClearSync() {
+  std::lock_guard lock(linkState.mutex);
+  linkState.syncInbox.clear();
+}
 
 extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeStopLan(JNIEnv*, jclass) {
   linkState.stop();

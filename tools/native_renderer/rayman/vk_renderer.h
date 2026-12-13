@@ -80,6 +80,7 @@ class Renderer {
     stage("instance");
     if (!CreateInstance(extraInstanceExtensions)) return false;
     if (surface) {
+      liveSurface_ = true;
       stage("surface");
       surface_ = surface(instance_);
       if (!surface_) return Fail("surface creation failed");
@@ -619,10 +620,21 @@ class Renderer {
     EndCommandBuffer(uploads_);
     uint32_t imageIndex = 0;
     VkImage present = offscreen_.image;
-    if (surface_) {
-      VkResult r = swapchain_ ? vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, acquired_, VK_NULL_HANDLE, &imageIndex)
-                              : VK_ERROR_OUT_OF_DATE_KHR;
+    if (liveSurface_) {
+      if (!surface_ || !swapchain_) {
+        swapchainStale_ = true;
+        SubmitUploadsOnly();
+        return false;
+      }
+      // Finite timeout (100 ms) so Android standby/background SurfaceFlinger
+      // stalls cannot deadlock vkAcquireNextImageKHR forever.
+      VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 100000000ULL, acquired_, VK_NULL_HANDLE, &imageIndex);
       if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (log) {
+          char msg[96];
+          std::snprintf(msg, sizeof(msg), "vkAcquireNextImageKHR returned %d; marking swapchain stale", int(r));
+          log(msg);
+        }
         swapchainStale_ = true;
         SubmitUploadsOnly();
         return false;
@@ -925,6 +937,23 @@ class Renderer {
   // True after the swapchain stopped matching its surface (resize, rotation,
   // surface lost): call Recreate().
   bool stale() const { return swapchainStale_; }
+  bool hasSwapchain() const { return surface_ != VK_NULL_HANDLE && swapchain_ != VK_NULL_HANDLE; }
+
+  // Releases the swapchain and surface while the app is backgrounded/sleeping.
+  void DetachSurface() {
+    if (!device_) return;
+    vkDeviceWaitIdle(device_);
+    swapchainImages_.clear();
+    if (swapchain_) {
+      vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+      swapchain_ = VK_NULL_HANDLE;
+    }
+    if (surface_) {
+      vkDestroySurfaceKHR(instance_, surface_, nullptr);
+      surface_ = VK_NULL_HANDLE;
+    }
+    swapchainStale_ = true;
+  }
 
   // New swapchain for the current surface, or for a new surface from the
   // factory (Android hands out a new window when the app comes back).
@@ -933,13 +962,18 @@ class Renderer {
     swapchainImages_.clear();
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
+    swapchainStale_ = true;
     if (surface) {
-      if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+      if (surface_) {
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+      }
       surface_ = surface(instance_);
       if (!surface_) return Fail("surface creation failed");
     }
+    if (!CreateSwapchain()) return false;
     swapchainStale_ = false;
-    return CreateSwapchain();
+    return true;
   }
 
   // Aspect ratio of the frames the game draws (width / height).
@@ -1136,8 +1170,12 @@ class Renderer {
   }
 
   bool CreateSwapchain() {
-    VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps);
+    if (!surface_) { swapchainStale_ = true; return Fail("no surface"); }
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) {
+      swapchainStale_ = true;
+      return Fail("surface capabilities failed");
+    }
     uint32_t count = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface_, &count, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(count);
@@ -1146,6 +1184,10 @@ class Renderer {
     for (auto& f : formats)
       if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { format = f; break; }
     extent_ = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{width_, height_};
+    if (extent_.width == 0 || extent_.height == 0) {
+      swapchainStale_ = true;
+      return Fail("zero surface extent");
+    }
     // Android reports a rotation from the panel's natural (portrait)
     // orientation; the extent is already the window's (landscape). Render
     // upright and let the compositor rotate: identity transform.
@@ -2047,6 +2089,7 @@ class Renderer {
   VkCommandPool cmdPool_ = VK_NULL_HANDLE;
   VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
   std::vector<VkImage> swapchainImages_;
+  bool liveSurface_ = false;
   bool swapchainStale_ = false;
   bool swapchainBgra_ = false;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;

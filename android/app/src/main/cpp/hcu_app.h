@@ -8,6 +8,7 @@
 #include "generated/android/hcu_init.h"
 #include "hcu_paths.h"
 #include "hcu_dlc.h"
+#include "hcu_achievements_android.h"
 #include "live_fix.h"
 #include "title_start.h"
 #include "d3d_capture.h"
@@ -44,8 +45,10 @@ class HcuApp : public rex::ReXApp {
     hcu::live::Install({
         .stats_file = hcu::StatsFilePath(user_data_root(), 0x58410A18),
         .user = {profile->xuid(), profile->name()},
+        .bridge = {.open_achievements = [] { hcu::android::RequestOpenAchievements(); }},
         .kernel = kernel,
     });
+    hcu::android::AttachAchievements(kernel);
     hcu::SetTitleStartInputSystem(static_cast<rex::input::InputSystem*>(runtime()->input_system()));
   }
 };

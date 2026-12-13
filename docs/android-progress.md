@@ -10,12 +10,34 @@ UI 模板遮罩修复已安装，用户确认当前主菜单看起来正常。�
 
 当前 UI 修复 APK SHA-256：`D085BB2A2248040FE1BB603F7CB65CB27DD9A847F612CF98276848065F918AB2`。原基线 APK SHA-256：`D34737DE5A06878428C6D07181CAF2FEA588B92DFAD8231A70E272EA078788CE`。GPU 插件 SHA-256：`29F8F4177BC659F83AA020E0F22F4B2635F73409978FA741BECD4DA2F5655C15`。运行时仍为原参考预编译 SDK。
 
+## 启动流程：去掉开始界面
+
+2026-12-12：去掉带标题、状态文字、授权按钮、Turnip 开关和“校验并启动”按钮的开始界面。`LauncherActivity` 变成无界面入口，`onCreate` 只设黑底窗口，`onResume` 直接校验并进入 `MainActivity`；弹窗只用于三种阻塞情况：未授予“所有文件访问”、`game/default.xex` 不存在（给出完整路径）、`default.xex` SHA-256 与上游不一致。授权返回后自动继续。`MainActivity` 不再读取 `turnip` / `driverDirectory` extras，固定传入系统 Vulkan。Turnip 资源仍留在 `assets`，可在后续清理中删除以缩小 APK。
+
+## 暂停菜单、图标与按键布局
+
+2026-12-12：APK 图标改用项目根目录 `icon.jpg`，`tools/make-icon.py` 生成自适应图标（108dp 画布内 72% 安全区前景 + `#0B1A16` 底色）与各密度传统/圆形图标，`AndroidManifest` 声明 `icon` / `roundIcon`。
+
+暂停菜单为覆盖在 SDL Surface 之上的 Android 视图（`PauseMenuView`），由 Back / Select / Menu 键打开（Start 留给游戏，标题界面需要）。暂停由原生实现：`hcu::native_backend::Present()` 在 guest 交换线程上等待，游戏因此停在帧边界，Android 覆盖层仍可交互；`nativeSetPaused` 由 `MainActivity` 调用。菜单项：显示帧数（默认开）、ABXY 布局（任天堂布局，A↔B、X↔Y）、继续游戏、退出游戏（两段确认）。选项存于应用 `SharedPreferences`（`hcu.xml`：`fps_overlay`、`nintendo_abxy`），重装保留，`adb install -r` 不会清空。ABXY 交换在 `MainActivity.dispatchKeyEvent` 重写按键码，物理与注入事件都生效，日志里的 `key=` 为映射后键码。
+
+真机验证（`c53b4da`）：启动无开始界面直接进游戏；选角画面按 Select 菜单出现、游戏画面冻结（暂停期间 `HCU native LIVE frame` 计数停止，7 秒内未推进），退出菜单后继续播放；帧数开关隐藏/恢复右上角面板并写入配置；开启任天堂布局后注入 A（96）日志为 `key=97 (raw=96)`，游戏内按键提示随之互换。
+
+## 拓展屏（第二屏）
+
+2026-12-12：设备暴露两个内部显示器。displayId 0 是游戏用屏幕（1080×1920，60/120Hz）；displayId 4 名为 `Screen-2`（1080×1240，120Hz），带 `FLAG_PRESENTATION`、触摸为 EXTERNAL，横屏逻辑区域 1240×1080，即 `sw468dp w538dp h444dp 369dpi`。当前该显示被 `rip.moth.cocoonshell/.ExternalDisplayActivity` 占据；`screencap -d 4` 返回 0 字节（该显示为 `FLAG_SECURE`），因此第二屏画面只能用真机目视，证据看 `dumpsys window windows`。
+
+实现走标准 `Presentation`：`SecondScreen` 选取 `FLAG_PRESENTATION` 且可用的显示器，`SecondScreenPanel` 在 4Hz 刷新。窗口加 `FLAG_NOT_FOCUSABLE`，避免抢走手柄焦点：`dumpsys` 确认第二屏 `mCurrentFocus` 仍是 cocoonshell，`mObscuringWindow` 为 `com.hcu.port`，窗口 frame 1240×1080、`HAS_DRAWN`、`isVisible=true`。暂停菜单第三项可开关面板（`second_screen`，默认开）。
+
+面板 v1 内容：运行/暂停状态、大号 FPS 与最近 3 秒帧率曲线、GPU 时间、CPU 主线程、整帧、进程 CPU、绘制调用、纹理/管线、当前按键布局与操作提示。数据来自 `hcu::performance::Read()` 与 `hcu::native_backend::FrameCounters()`，JNI `nativeGetStats()` 返回 10 个 double。
+
+注意：`dev.nxnative.android.origamiking` 也会在该显示上创建 presentation 窗口，同屏只能有一个在顶；我们的窗口当前是顶层。
+
 ## 已完成
 
 - `hcu_android_manifest.toml` 使用已校验的 `roms/extracted/default.xex`，保留上游默认 codegen 配置。生成 275 个文件，codegen 成功退出；全部游戏生成代码已通过 NDK ARM64 编译。
 - 建立 `com.hcu.port` 的 Gradle/CMake/SDL Java 工程，复用 Alice 的 Android SDK、AdrenoTools、驱动加载、线程处理。没有编入 Renut、换装、UE3 流送等专属模块。
 - 接入上游离线 Live、排行榜、成就 ID 0 别名、标题 Start 按键修复、原生 CRT 加速。标题 Start 与存档创建已运行验证；完整离线服务尚待验收。
-- 启动器包含存储授权入口、XEX SHA-256 校验、Turnip/系统 Vulkan 选择。初版以实体手柄为主，尚未接入虚拟手柄及完整设置页。
+- 启动入口无界面：`LauncherActivity` 只做存储授权与 `default.xex` SHA-256 校验，通过后立刻进入 `MainActivity`，仅缺权限或本体时弹窗。Turnip 切换已移除，固定系统 Vulkan。初版以实体手柄为主，尚未接入虚拟手柄及完整设置页。
 - 所有游戏数据路径固定为机身 `/storage/emulated/0/Games/HardCorpsUprising/`；ROM、原始 DLC、存档、配置、元数据、缓存及日志均位于该目录。Turnip 的可执行库解压到应用内部供 Android 加载，缓存仍在 Games。
 - 原始 DLC 放在 `Content/0000000000000000/58410A18/00000002/`。启动时验证包的签名类型、Title ID 和内容类型，再通过 SDK `InstallContent` 安装到 `user_data/0000000000000000/58410A18/` 并生成 Headers。
 - 已部署 8,346 个本体目录文件（包含 8,345 个游戏文件及 `_stfs_manifest.json`），共 1,007,695,446 字节；3 个 DLC 包共 40,091,648 字节。真机 XEX 和 3 个 DLC 的 SHA-256 与本机一致，文件数量一致。部署不覆盖已有 `hcu.toml`、存档、缓存或日志。

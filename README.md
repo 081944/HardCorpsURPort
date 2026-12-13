@@ -24,9 +24,31 @@
 └── deployment.json                     # 最近一次 PC 数据部署校验记录
 ```
 
-Android 应用必须获得“所有文件访问”权限。启动器每次启动前校验 `default.xex` SHA-256；首次启动会把有效 DLC 安装到 `user_data`，生成 SDK 枚举需要的 Headers。DLC 必须为 Title ID `58410A18`、内容类型 `00000002`。
+Android 应用必须获得“所有文件访问”权限。应用没有独立的开始界面：启动后直接校验 `game/default.xex` 的 SHA-256 并进入游戏，只有缺少授权或本体时才弹窗说明。首次启动会把有效 DLC 安装到 `user_data`，生成 SDK 枚举需要的 Headers。DLC 必须为 Title ID `58410A18`、内容类型 `00000002`。
 
-内置 Turnip 的可执行驱动库会解压到应用内部目录供 Android 加载；其游戏缓存仍在上述 `cache/` 下。
+绘制固定走系统 Vulkan；内置 Turnip 的驱动库仍打包在 APK 中（`assets/turnip-26-r8`），但不再提供运行时切换，因为该驱动在本作上呈现黑屏。
+
+## 暂停菜单
+
+游戏运行中按 **Back / Select / Menu** 键打开暂停菜单（Start 留给游戏，标题界面需要它）。菜单内用十字键移动、A 确认、B 返回游戏，也可以直接触摸操作：
+
+- **显示帧数**：开关右上角 FPS / GPU / CPU / 整帧面板，默认开启。
+- **ABXY 布局**：开启后 A↔B、X↔Y 互换，即任天堂布局。
+- **继续游戏 / 退出游戏**：退出需要再按一次确认。
+
+暂停由原生负责：`hcu::native_backend::Present()` 在 guest 交换线程上等待，游戏停在帧边界，覆盖层仍可操作。两个选项写入应用私有 `SharedPreferences`（`hcu.xml`），覆盖安装后保留。
+
+## 第二屏
+
+AYN Thor 的第二块屏是独立显示器（displayId 4，1080×1240@120，带 `FLAG_PRESENTATION`），应用用标准 `Presentation` 在其上显示面板，不占用游戏窗口。默认显示运行状态：大号 FPS 与最近 3 秒帧率曲线、GPU / CPU 主线程 / 整帧 / 进程 CPU、绘制调用、纹理与管线数、暂停状态与当前按键布局。面板窗口设为 `FLAG_NOT_FOCUSABLE`，点第二屏不会把手柄输入焦点抢走；暂停菜单里的“第二屏状态面板”可关闭它。
+
+第二屏受 `FLAG_SECURE` 保护，`adb screencap -d 4` 抓不到内容，只能用真机目视验收。
+
+应用图标由根目录 `icon.jpg` 生成，重新生成：
+
+```powershell
+python tools/make-icon.py
+```
 
 ## 本机开发
 

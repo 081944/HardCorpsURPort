@@ -9,6 +9,7 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <application android:label="Hard Corps: Uprising" android:theme="@android:style/Theme.Material.NoActionBar"
+        android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false" android:requestLegacyExternalStorage="true">
         <activity android:name=".LauncherActivity" android:exported="true" android:screenOrientation="sensorLandscape">
             <intent-filter>

@@ -28,6 +28,7 @@ final class PauseMenuView extends FrameLayout {
         void onQuitGame();
         void onFpsOverlayChanged(boolean visible);
         void onAbxySwapChanged(boolean nintendo);
+        void onVibrationChanged(boolean enabled);
         void onSecondScreenChanged(boolean enabled);
     }
 
@@ -59,7 +60,7 @@ final class PauseMenuView extends FrameLayout {
     private TextView quitLabel;
 
     PauseMenuView(Context context, Listener listener, boolean fpsVisible, boolean nintendo,
-                  boolean secondScreen) {
+                  boolean vibrationEnabled, boolean secondScreen) {
         super(context);
         this.listener = listener;
         setBackgroundColor(0xCC000000);
@@ -110,6 +111,8 @@ final class PauseMenuView extends FrameLayout {
         });
         addToggle(panel, "ABXY 布局", "开启后 A↔B、X↔Y 互换（任天堂布局）", nintendo,
                 listener::onAbxySwapChanged);
+        addToggle(panel, "震动反馈", "将游戏震动信号接入机身马达", vibrationEnabled,
+                listener::onVibrationChanged);
         addToggle(panel, "第二屏状态面板", "在拓展屏显示帧率曲线与运行状态", secondScreen,
                 listener::onSecondScreenChanged);
         addPlaytestOptions(panel);

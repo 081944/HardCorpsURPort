@@ -133,10 +133,22 @@ public class SDLControllerManager
         }
         */
 
-        return ((sources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 ||
-                ((sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD) ||
-                ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
-        );
+        boolean hasJoystick = (sources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0;
+        boolean hasDpad = (sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+        boolean hasGamepad = (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+        if (!hasJoystick && !hasDpad && !hasGamepad) {
+            return false;
+        }
+        // Ignore built-in non-controller devices (e.g. fingerprint sensors like
+        // gf_input) that expose a stray gamepad/dpad keycode without joystick
+        // axes, USB/BT IDs, or an Android controller number.
+        if (!hasJoystick &&
+                device.getControllerNumber() == 0 &&
+                device.getVendorId() == 0 &&
+                device.getProductId() == 0) {
+            return false;
+        }
+        return true;
     }
 
 }

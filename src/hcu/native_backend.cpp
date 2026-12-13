@@ -5,11 +5,16 @@
 #include <rex/memory.h>
 #include <SDL3/SDL.h>
 #include <android/native_window.h>
+#include <android/native_window_jni.h>
 #include <jni.h>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 REXCVAR_DEFINE_BOOL(hcu_native_renderer, true, "HCU", "Render intercepted D3D calls directly with native Vulkan");
 
@@ -17,10 +22,14 @@ namespace hcu::native_backend {
 namespace {
 std::unique_ptr<native::Renderer> renderer;
 SDL_Window* window=nullptr;
+ANativeWindow* activeWindow=nullptr;
+ANativeWindow* pendingWindow=nullptr;
+ANativeWindow* surfaceFactoryWindow=nullptr;
 bool frameOpen=false;
 std::atomic<uint32_t> requestedHeight{0};
 std::atomic<bool> smoothSprites{true};
 std::atomic<bool> powerSaving{true};
+std::atomic<bool> surfaceDirty{false};
 
 void BeginFrameIfNeeded() {
   if (frameOpen) return;
@@ -31,18 +40,67 @@ void BeginFrameIfNeeded() {
   frameOpen=true;
 }
 std::atomic<double> gpuMs{-1};
+// The guest swap runs on the guest thread, so holding it here stops the game
+// between frames instead of only stopping presentation.
+std::mutex pauseMutex;
+std::condition_variable pauseSignal;
+bool menuPaused=false;
+bool backgroundPaused=false;
+bool exiting=false;
 uint32_t U32(const uint8_t* p,size_t offset) {uint32_t v;std::memcpy(&v,p+offset,4);return v;}
 uint64_t U64(const uint8_t* p,size_t offset) {uint64_t v;std::memcpy(&v,p+offset,8);return v;}
-VkSurfaceKHR MakeSurface(VkInstance instance) {
-  auto* nativeWindow=static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+ANativeWindow* AcquirePendingWindow() {
+  std::lock_guard lock(pauseMutex);
+  if (pendingWindow) {
+    ANativeWindow_acquire(pendingWindow);
+    return pendingWindow;
+  }
+  return nullptr;
+}
+ANativeWindow* FallbackSdlWindow() {
+  if(!window) return nullptr;
+  auto* w = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
       SDL_GetWindowProperties(window),SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,nullptr));
+  if (w) ANativeWindow_acquire(w);
+  return w;
+}
+VkSurfaceKHR MakeSurface(VkInstance instance) {
+  ANativeWindow* nativeWindow = surfaceFactoryWindow;
   if(!nativeWindow) return VK_NULL_HANDLE;
   VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
   info.window=nativeWindow;
   VkSurfaceKHR surface=VK_NULL_HANDLE;
-  vkCreateAndroidSurfaceKHR(instance,&info,nullptr,&surface);
+  VkResult r = vkCreateAndroidSurfaceKHR(instance,&info,nullptr,&surface);
+  if (r != VK_SUCCESS) {
+    REXLOG_ERROR("HCU native Vulkan: vkCreateAndroidSurfaceKHR failed ({}) for window={}", int(r), static_cast<const void*>(nativeWindow));
+    return VK_NULL_HANDLE;
+  }
   return surface;
 }
+}
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeSetSurface(
+    JNIEnv* env, jclass, jobject surface) {
+  ANativeWindow* next = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+  {
+    std::lock_guard lock(pauseMutex);
+    if (pendingWindow == next) {
+      if (next) ANativeWindow_release(next);
+      return;
+    }
+    if (pendingWindow) ANativeWindow_release(pendingWindow);
+    pendingWindow = next;
+    surfaceDirty.store(true, std::memory_order_relaxed);
+    REXLOG_INFO("HCU native surface updated: window={}", static_cast<const void*>(pendingWindow));
+  }
+  pauseSignal.notify_all();
+}
+extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_MainActivity_nativeSetExiting(
+    JNIEnv*, jclass) {
+  {
+    std::lock_guard lock(pauseMutex);
+    exiting = true;
+  }
+  pauseSignal.notify_all();
 }
 extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_PauseMenuView_nativeSetPowerSaving(
     JNIEnv*, jclass, jboolean enabled) {
@@ -71,9 +129,15 @@ void Initialize(rex::memory::Memory* memory) {
   SDL_GetWindowSizeInPixels(window,&width,&height);
   auto candidate=std::make_unique<native::Renderer>();
   candidate->log=[](const char* message){REXLOG_INFO("HCU native Vulkan: {}",message);};
+  ANativeWindow* initWindow = AcquirePendingWindow();
+  if (!initWindow) initWindow = FallbackSdlWindow();
+  surfaceFactoryWindow = initWindow;
   if(!candidate->Init(nullptr,{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME},MakeSurface,width,height)) {
+    surfaceFactoryWindow = nullptr;
+    if (initWindow) ANativeWindow_release(initWindow);
     REXLOG_ERROR("HCU native Vulkan initialization failed: {}",candidate->error());return;
   }
+  surfaceFactoryWindow = nullptr;
   candidate->SetLayoutSource(hcu::native_layout::Layout);
   candidate->SetShaderSource([](uint64_t hash,bool vertex) {
     char name[64];std::snprintf(name,sizeof(name),"%016llX_%s.spv",(unsigned long long)hash,vertex?"vs":"ps");
@@ -86,7 +150,8 @@ void Initialize(rex::memory::Memory* memory) {
     return uint64_t(pa)+size<=0x20000000ull?memory->physical_membase()+pa:nullptr;
   });
   renderer=std::move(candidate);
-  REXLOG_INFO("HCU native Vulkan LIVE ready {}x{}; Xenos drawing disabled",width,height);
+  activeWindow=initWindow;
+  REXLOG_INFO("HCU native Vulkan LIVE ready {}x{} window={}; Xenos drawing disabled",width,height,static_cast<const void*>(activeWindow));
 }
 void SubmitDraw(native::DrawCall call) {
   if (!renderer) return;
@@ -149,8 +214,66 @@ void SubmitTarget(const uint8_t* state, uint32_t entry, uint32_t flags, const ui
   }
 }
 void Present() {
-  if(!renderer || !frameOpen) return;
-  if(renderer->stale()) renderer->Recreate(MakeSurface);
+  ANativeWindow* current = nullptr;
+  {
+    std::unique_lock lock(pauseMutex);
+    while (!exiting && (menuPaused || backgroundPaused || !pendingWindow)) {
+      if ((backgroundPaused || !pendingWindow) && renderer && renderer->hasSwapchain()) {
+        lock.unlock();
+        renderer->DetachSurface();
+        if (activeWindow) {
+          ANativeWindow_release(activeWindow);
+          activeWindow = nullptr;
+        }
+        surfaceDirty.store(true, std::memory_order_relaxed);
+        REXLOG_INFO("HCU native Vulkan surface detached (background)");
+        lock.lock();
+        continue;
+      }
+      pauseSignal.wait(lock);
+    }
+    if (exiting) {
+      if (renderer && frameOpen) {
+        renderer->DiscardFrame();
+        frameOpen = false;
+      }
+      return;
+    }
+    current = pendingWindow;
+    if (current) ANativeWindow_acquire(current);
+  }
+  if(!renderer || !frameOpen) {
+    if (current) ANativeWindow_release(current);
+    return;
+  }
+  if (!current) {
+    renderer->DiscardFrame();
+    frameOpen = false;
+    surfaceDirty.store(true, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    return;
+  }
+  if (current != activeWindow || surfaceDirty.load(std::memory_order_relaxed) ||
+      renderer->stale() || !renderer->hasSwapchain()) {
+    surfaceFactoryWindow = current;
+    bool ok = renderer->Recreate(MakeSurface);
+    surfaceFactoryWindow = nullptr;
+    if (!ok) {
+      REXLOG_WARN("HCU native Vulkan surface recreate deferred: {} (window={})", renderer->error(), static_cast<const void*>(current));
+      ANativeWindow_release(current);
+      renderer->DiscardFrame();
+      frameOpen = false;
+      surfaceDirty.store(true, std::memory_order_relaxed);
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+      return;
+    }
+    if (activeWindow) ANativeWindow_release(activeWindow);
+    activeWindow = current;  // transfer acquired ref
+    surfaceDirty.store(false, std::memory_order_relaxed);
+    REXLOG_INFO("HCU native Vulkan swapchain recreated (window={})", static_cast<const void*>(activeWindow));
+  } else {
+    ANativeWindow_release(current);
+  }
   renderer->EndFrame(nullptr);frameOpen=false;
   gpuMs.store(renderer->GpuMs(),std::memory_order_relaxed);
   static uint32_t frames=0;
@@ -160,6 +283,34 @@ void Present() {
     for(const auto& [reason,n]:renderer->TakeSkipReasons()) REXLOG_WARN("HCU native skip {}: {}",n,reason);
     renderer->TakeNotes();
   }
+}
+void SetPaused(bool value) {
+  std::lock_guard lock(pauseMutex);
+  if(menuPaused==value) return;
+  menuPaused=value;
+  REXLOG_INFO("HCU pause={}",menuPaused);
+  if(!menuPaused && !backgroundPaused) pauseSignal.notify_all();
+}
+void SetBackgroundPaused(bool value) {
+  std::lock_guard lock(pauseMutex);
+  if(backgroundPaused==value) return;
+  backgroundPaused=value;
+  surfaceDirty.store(true, std::memory_order_relaxed);
+  REXLOG_INFO("HCU backgroundPause={}",backgroundPaused);
+  if(!menuPaused && !backgroundPaused) pauseSignal.notify_all();
+}
+void MarkSurfaceDirty() {
+  surfaceDirty.store(true, std::memory_order_relaxed);
+}
+bool Paused() {
+  std::lock_guard lock(pauseMutex);
+  return menuPaused || backgroundPaused;
+}
+void FrameCounters(uint32_t& draws,uint32_t& textures,uint32_t& pipelines) {
+  draws=textures=pipelines=0;
+  if(!renderer) return;
+  const auto& s=renderer->stats();
+  draws=s.draws;textures=s.textures;pipelines=s.pipelines;
 }
 double GpuMs() {return gpuMs.load(std::memory_order_relaxed);}
 }

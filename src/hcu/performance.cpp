@@ -18,11 +18,35 @@ namespace {
 using Clock=std::chrono::steady_clock;
 std::mutex statsMutex;
 double fps=0, frameMs=0, cpuMs=-1;
+double gpuMs=-1, processCpu=-1;
+uint64_t frames=0;
 Clock::time_point lastSample{};
 double ThreadCpuMs() {
   timespec t{};
   if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)) return -1;
   return double(t.tv_sec)*1000+double(t.tv_nsec)/1e6;
+}
+void RefreshGpu() {
+  using ReadGpu=bool(*)(double*,uint64_t*);
+  static ReadGpu readGpu=nullptr;
+  if(!readGpu) {
+    if(auto handle=dlopen("librexgpu-xenosrd.so",RTLD_NOW|RTLD_NOLOAD)) {
+      readGpu=reinterpret_cast<ReadGpu>(dlsym(handle,"HcuReadGpuTiming"));
+      dlclose(handle);
+    }
+  }
+  static double previousNs=0;
+  static uint64_t previousFrames=0;
+  static auto lastGpu=Clock::time_point{};
+  const auto now=Clock::now();
+  double ns=0;
+  uint64_t gpuFrames=0;
+  if(readGpu && readGpu(&ns,&gpuFrames) && gpuFrames>previousFrames) {
+    gpuMs=(ns-previousNs)/(gpuFrames-previousFrames)/1e6;
+    previousNs=ns;previousFrames=gpuFrames;lastGpu=now;
+  }
+  if(now-lastGpu>std::chrono::seconds(2)) gpuMs=-1;
+  if(hcu::native_backend::Enabled()) gpuMs=hcu::native_backend::GpuMs();
 }
 }
 void FrameSubmitted() {
@@ -63,34 +87,31 @@ void FrameSubmitted() {
   frameMs=elapsed/count;fps=1000/frameMs;cpuMs=currentCpu>=0?cpu/count:-1;lastSample=now;
   elapsed=cpu=0;count=0;
 }
-std::string PanelText() {
-  using ReadGpu=bool(*)(double*,uint64_t*);
-  static ReadGpu readGpu=nullptr;
-  if(!readGpu) {
-    if(auto handle=dlopen("librexgpu-xenosrd.so",RTLD_NOW|RTLD_NOLOAD)) {
-      readGpu=reinterpret_cast<ReadGpu>(dlsym(handle,"HcuReadGpuTiming"));
-      dlclose(handle);
-    }
-  }
-  static double previousNs=0,gpuMs=-1;
-  static uint64_t previousFrames=0;
-  static auto lastGpu=Clock::time_point{};
-  const auto now=Clock::now();
-  double ns=0;uint64_t frames=0;
-  if(readGpu && readGpu(&ns,&frames) && frames>previousFrames) {
-    gpuMs=(ns-previousNs)/(frames-previousFrames)/1e6;
-    previousNs=ns;previousFrames=frames;lastGpu=now;
-  }
-  if(now-lastGpu>std::chrono::seconds(2)) gpuMs=-1;
-  if(hcu::native_backend::Enabled()) gpuMs=hcu::native_backend::GpuMs();
-  char gpu[48],cpu[48],panel[320];
-  if(gpuMs>=0) std::snprintf(gpu,sizeof(gpu),"%.2f ms",gpuMs);
-  else std::snprintf(gpu,sizeof(gpu),"未采集");
+void ProcessSampled(double percent) {
   std::lock_guard lock(statsMutex);
-  bool active=fps>0 && now-lastSample<std::chrono::seconds(2);
-  if(active && cpuMs>=0) std::snprintf(cpu,sizeof(cpu),"%.2f ms",cpuMs);
+  processCpu=percent;
+}
+Sample Read() {
+  RefreshGpu();
+  std::lock_guard lock(statsMutex);
+  const auto now=Clock::now();
+  const bool active=fps>0 && now-lastSample<std::chrono::seconds(2);
+  return Sample{active?fps:0,active?frameMs:0,active?cpuMs:-1,gpuMs,processCpu,frames,
+                hcu::native_backend::Paused()};
+}
+void CountFrame() {
+  std::lock_guard lock(statsMutex);
+  ++frames;
+}
+std::string PanelText() {
+  const Sample sample=Read();
+  char gpu[48],cpu[48],panel[320];
+  if(sample.gpuMs>=0) std::snprintf(gpu,sizeof(gpu),"%.2f ms",sample.gpuMs);
+  else std::snprintf(gpu,sizeof(gpu),"未采集");
+  if(sample.cpuMs>=0) std::snprintf(cpu,sizeof(cpu),"%.2f ms",sample.cpuMs);
   else std::snprintf(cpu,sizeof(cpu),"未采集");
-  std::snprintf(panel,sizeof(panel),"FPS    %.1f\nGPU    %s\nCPU    %s\n整帧    %.2f ms\nGPU 游戏渲染 · CPU 主线程",active?fps:0,gpu,cpu,active?frameMs:0);
+  std::snprintf(panel,sizeof(panel),"FPS    %.1f\nGPU    %s\nCPU    %s\n整帧    %.2f ms\nGPU 游戏渲染 · CPU 主线程",
+                sample.fps,gpu,cpu,sample.frameMs);
   return panel;
 }
 }
@@ -104,6 +125,7 @@ REX_HOOK_RAW(sub_825520F8) {
   __imp__sub_825520F8(ctx, base);
   if (!swaps) return;
   hcu::performance::FrameSubmitted();
+  hcu::performance::CountFrame();
   using Clock = std::chrono::steady_clock;
   static auto started = Clock::now();
   static uint64_t frames = 0;
@@ -117,8 +139,9 @@ REX_HOOK_RAW(sub_825520F8) {
   getrusage(RUSAGE_SELF, &usage);
   const double cpu = usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6 +
                      usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6;
-  if (ready) REXLOG_INFO("HCU performance: guest_fps={:.2f}, process_cpu={:.1f}%", frames / seconds,
-                         100.0 * (cpu - previous_cpu) / seconds);
+  const double percent = 100.0 * (cpu - previous_cpu) / seconds;
+  if (ready) REXLOG_INFO("HCU performance: guest_fps={:.2f}, process_cpu={:.1f}%", frames / seconds, percent);
+  hcu::performance::ProcessSampled(percent);
   previous_cpu = cpu;
   ready = true;
   frames = 0;
