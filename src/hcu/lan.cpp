@@ -322,6 +322,55 @@ REX_HOOK_RAW(sub_827CAF98) {
   ctx.r3.u64 = 0;
 }
 
+// The room editor verifies one UTF-16 string synchronously before it queues
+// session creation. XLIVEBASE 0x5000C is absent on Android. Supply the packed
+// result consumed by 82529EBC, leaving the original completion path intact.
+namespace {
+bool ValidRoomText(const uint8_t* base, uint32_t descriptor) {
+  uint32_t units = LoadBE16(base, descriptor);
+  uint32_t text = LoadBE32(base, descriptor + 2);
+  // The editor reserves 17 units including NUL. An empty comment is valid.
+  if (!text || units == 0 || units > 17 || LoadBE16(base, text + 2 * (units - 1))) return false;
+  for (uint32_t i = 0; i + 1 < units; ++i) {
+    uint16_t c = LoadBE16(base, text + i * 2);
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return false;
+    if (c >= 0xd800 && c <= 0xdfff) {
+      if (c >= 0xdc00 || ++i >= units - 1) return false;
+      uint16_t low = LoadBE16(base, text + i * 2);
+      if (low < 0xdc00 || low > 0xdfff) return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_827CB4D0);
+REX_HOOK_RAW(sub_827CB4D0) {
+  if (!lan::Enabled() || ctx.lr != 0x82529E9C || ctx.r5.u32 != 1 ||
+      !ctx.r6.u32 || ctx.r7.u32 != 10 || !ctx.r8.u32 || ctx.r9.u32)
+    return __imp__sub_827CB4D0(ctx, base);
+
+  const bool valid = ValidRoomText(base, ctx.r6.u32);
+  const uint32_t result = ctx.r8.u32;
+  StoreBE16(base, result, 1);
+  StoreBE32(base, result + 2, result + 6);
+  StoreBE32(base, result + 6, valid ? 0u : 0x80070057u);
+  ctx.r3.u64 = 0;
+  REXLOG_INFO("HCU LAN room text local validation valid={}", valid);
+}
+
+REX_EXTERN(__imp__sub_82541C70);
+REX_HOOK_RAW(sub_82541C70) {
+  const uint32_t manager = ctx.r3.u32;
+  const bool local = lan::Enabled();
+  __imp__sub_82541C70(ctx, base);
+  if (local) {
+    REXLOG_INFO("HCU LAN create procedure finished flags={:08X} errors={:08X}/{:08X}",
+                LoadBE32(base, manager + 0x194), LoadBE32(base, manager + 0x34),
+                LoadBE32(base, manager + 0x38));
+  }
+}
+
 // Retain the runtime's guest handle for subsequent session operations, but
 // keep the session itself local: XGI does not provide a real hosting service.
 REX_EXTERN(__imp__XamSessionCreateHandle);

@@ -12,7 +12,8 @@
 - src/hcu/lan.cpp 在原版搜索的第二次调用中发起三轮广播，约 720 毫秒，最多收集八个不同地址的房间。每个房间的会话结构和详情按相同顺序写入游戏的搜索缓冲区，加入时按会话 ID 找到对应房主。只有发出加入请求才占用席位。搜索结果超过两分钟可重新搜索。
 - 每个进程在原版网络调用中使用独立的临时 LAN 名称和玩家 ID。原始离线账号和存档路径保持不变。联机不访问 Xbox Live。
 - 日志位于 Games/HardCorpsUprising/logs/hcu.log 及轮转日志。按 HCU LAN 筛选，依次关注 local lobby initialization delivered、session、published、quick match results 和 join request/reply。收到回复也可能是房间拒绝加入。
-- 用户报告旧版创建房间失败。本版待双机实测确认建房、搜房、加入和关卡同步。
+- 2026-12-13 10:14:50 和 10:14:58，设备日志均已记录大厅回环消息送达。10:14:55 和 10:15:20 均出现 XLIVEBASE 0x0005000C 未实现，未出现创建会话记录。0x82529E98 调用 0x827CB4D0 校验单条房间文字，接口失败会设置错误标志并清除通过标志。
+- 局域网模式下仅替换该同步调用，检查最多 16 个 UTF-16 代码单元、结束符、控制字符及代理对。允许空备注。结果写入原版 10 字节缓冲区，沿用原版后续流程。新日志按 room text local validation、session create、published、create procedure finished 的顺序排查。原生编译和链接检查通过，建房及双机联机待用户验收。
 
 ## 原版调用分析
 
