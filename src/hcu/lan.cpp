@@ -624,3 +624,49 @@ REX_HOOK_RAW(sub_825706B0) {
   }
   __imp__sub_825706B0(ctx, base);
 }
+
+// The create-room screen copies the saved UTF-16 name on entry. When empty,
+// 82525450 substitutes the offline account name. Seed it before that copy.
+namespace {
+constexpr uint32_t roomName = 0x82CB9980;
+void RollRoomName(uint8_t* base, uint32_t menu) {
+  constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  char name[] = "Room0000";
+  bool same;
+  do {
+    same = true;
+    for (unsigned i = 4; i < 8; ++i) {
+      name[i] = alphabet[arc4random_uniform(sizeof(alphabet) - 1)];
+      same &= LoadBE16(base, roomName + i * 2) == uint16_t(name[i]);
+    }
+  } while (same);
+  for (unsigned i = 0; i < sizeof(name); ++i) {
+    StoreBE16(base, roomName + i * 2, name[i]);
+    if (menu) StoreBE16(base, menu + 0x48 + i * 2, name[i]);
+  }
+  if (menu) {
+    // 82526468 renders the narrow copy. The next screen validates the wide one.
+    std::memcpy(base + menu + 0x6a, name, sizeof(name));
+  }
+  REXLOG_INFO("HCU LAN room name {}", name);
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_82525F18);
+REX_HOOK_RAW(sub_82525F18) {
+  if (lan::Enabled()) RollRoomName(base, 0);
+  __imp__sub_82525F18(ctx, base);
+}
+
+// Only the two directional queries in online_create_room.bin, row 1.
+// The game handles auto-repeat itself and keeps the other rows unchanged.
+REX_EXTERN(__imp__sub_8250E998);
+REX_HOOK_RAW(sub_8250E998) {
+  const bool direction = (ctx.lr == 0x82526748 && ctx.r5.u32 == 0x80) ||
+                         (ctx.lr == 0x825268B8 && ctx.r5.u32 == 0x20);
+  const uint32_t menu = direction && ctx.r29.u32 == 1 ? ctx.r31.u32 : 0;
+  __imp__sub_8250E998(ctx, base);
+  if (!menu || !ctx.r3.u32 || !lan::Enabled()) return;
+  uint32_t editor = LoadBE32(base, menu + 0x40);
+  if (!editor || LoadBE32(base, editor + 4) == 3) RollRoomName(base, menu);
+}
