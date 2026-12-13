@@ -13,6 +13,7 @@ import android.graphics.Typeface;
 import org.libsdl.app.SDLActivity;
 
 public class MainActivity extends SDLActivity {
+    private static native void nativeStopLan();
     public static native long nativeGetPresentCount();
     public static native String nativeGetPerformance();
     private TextView performancePanel;
@@ -78,7 +79,7 @@ public class MainActivity extends SDLActivity {
     @Override protected void onDestroy() {
         diagnostics.removeCallbacks(samplePresentation);
         diagnostics.removeCallbacks(samplePerformance);
-        LanDialog.stop();
+        nativeStopLan();
         super.onDestroy();
     }
 }
