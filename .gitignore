@@ -9,15 +9,25 @@
 /android/.gradle/
 /android/local.properties
 /android/app/src/main/jniLibs/**/*.so
-/android/app/src/main/assets/turnip-*/*.so
+/android/app/src/main/assets/turnip-*/
 /third_party/rexglue-android-arm64/
 /third_party/rexglue-0.10-cli/
 /third_party/rexglue-sdk-src/
 /third_party/libadrenotools/
 /third_party/hcu-upstream/
 /generated/
+
+# 本机工作规则与调试产物（仅本地保留）
+/AGENTS.md
+/.workbuddy/
 *.apk
 *.keystore
 *.jks
+*.spv
+*.hcf
+*.log
+*.miora
 __pycache__/
 *.pyc
+Thumbs.db
+.DS_Store
