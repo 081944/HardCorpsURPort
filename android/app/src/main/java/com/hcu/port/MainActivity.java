@@ -458,6 +458,12 @@ public class MainActivity extends SDLActivity {
         if (achievementsView != null && achievementsView.isOpen()) return achievementsView.handleKey(event);
         if (pauseMenu != null && pauseMenu.isOpen()) return pauseMenu.handleKey(event);
         final int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                CharacterBar.cycleNextCharacter();
+            }
+            return true;
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN && isPauseKey(keyCode)) {
             pauseGame();
             return true;
@@ -473,10 +479,9 @@ public class MainActivity extends SDLActivity {
                 event.getDeviceId(), event.getScanCode(), event.getFlags(), event.getSource()));
     }
 
-    /** Back, Select or Menu opens the pause menu; Start stays with the game. */
+    /** Back or Menu opens the pause menu; Select cycles characters; Start stays with the game. */
     private static boolean isPauseKey(int keyCode) {
-        return keyCode == KeyEvent.KEYCODE_BUTTON_SELECT
-                || keyCode == KeyEvent.KEYCODE_BACK
+        return keyCode == KeyEvent.KEYCODE_BACK
                 || keyCode == KeyEvent.KEYCODE_MENU;
     }
 

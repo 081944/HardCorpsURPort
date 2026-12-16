@@ -174,7 +174,7 @@ final class SecondScreenPanel extends LinearLayout {
         addView(footer, match());
 
         TextView hint = new TextView(context);
-        hint.setText("Select / 返回 菜单   ·   Start 开始游戏");
+        hint.setText("Select 切角色   ·   返回 菜单   ·   Start 开始游戏");
         hint.setTextSize(10);
         hint.setTypeface(Typeface.DEFAULT_BOLD);
         hint.setTextColor(MUTED);

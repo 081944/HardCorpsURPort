@@ -213,6 +213,13 @@ final class CharacterBar extends LinearLayout {
         super.onDetachedFromWindow();
     }
 
+    static void cycleNextCharacter() {
+        int cur = nativeState(false);
+        if (cur >= 0 && cur < NAMES.length) {
+            nativeRequest(cur, (cur + 1) % NAMES.length);
+        }
+    }
+
     void refresh(boolean paused) {
         render(nativeState(paused), nativeColor(), nativeSlot());
     }

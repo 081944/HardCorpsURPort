@@ -63,7 +63,7 @@ constexpr int kCount = 5;
 constexpr int kColorCount = 7;
 constexpr uint8_t kOpState = 3;
 
-std::atomic<bool> visible{}, expanded{}, ready{};
+std::atomic<bool> visible{true}, expanded{}, ready{};
 std::atomic<int> active{-1}, request{-1};
 std::atomic<int> activeColor{-1}, colorRequest{-1};
 std::atomic<int> activeSlot{0};
@@ -632,9 +632,10 @@ REX_HOOK_RAW(sub_8246A8B0) {
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_hcu_port_CharacterBar_nativePanel(
-    JNIEnv*, jclass, jboolean shown) {
-  visible = shown;
-  if (!hcu::lan::Enabled()) Reset();
+    JNIEnv*, jclass, jboolean /*shown*/) {
+  // Keep character switching enabled even when the lower screen is off so
+  // gamepad SELECT can always cycle through all 5 characters.
+  visible = true;
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_com_hcu_port_CharacterBar_nativeState(
