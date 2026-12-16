@@ -1,4 +1,4 @@
-param([string]$SourceDir = 'E:/HardCorpsURPort_build/rexglue-sdk-src')
+param([string]$SourceDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/rexglue-sdk-src'))
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $baseline = 'f5337cdc947ff6d4c4196737e2c807a48f2a1fc2'

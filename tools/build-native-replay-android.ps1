@@ -1,6 +1,6 @@
 param(
     [string]$Ndk = "$env:LOCALAPPDATA/Android/Sdk/ndk/29.0.14206865",
-    [string]$RaymanSource = 'E:/HardCorpsURPort_build/rayman-renderer-reference'
+    [string]$RaymanSource = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/rayman-renderer-reference')
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot

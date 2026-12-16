@@ -1,6 +1,6 @@
 param(
     [string]$Sdk = "$env:LOCALAPPDATA/Android/Sdk",
-    [string]$BuildDir = 'E:/HardCorpsURPort_build/native',
+    [string]$BuildDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/native'),
     [int]$Jobs = 6
 )
 $ErrorActionPreference = 'Stop'

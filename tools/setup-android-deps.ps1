@@ -1,6 +1,6 @@
 param(
     [string]$Reference = 'D:/Port/AliceMadnessReturnsPort',
-    [string]$BuildRoot = 'E:/HardCorpsURPort_build'
+    [string]$BuildRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build')
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot

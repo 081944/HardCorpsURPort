@@ -1,6 +1,6 @@
 param(
-    [string]$XenosSource = 'E:/HardCorpsURPort_build/xenosrecomp-native-source',
-    [string]$RaymanSource = 'E:/HardCorpsURPort_build/rayman-renderer-reference',
+    [string]$XenosSource = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/xenosrecomp-native-source'),
+    [string]$RaymanSource = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/rayman-renderer-reference'),
     [string]$FmtInclude = 'D:/Port/MagnaCartaIIPort/third_party/renut-deps/app/thirdparty/reblue-XenosRecomp/thirdparty/fmt/include',
     [string]$Compiler = 'C:/w64devkit/w64devkit/bin/g++.exe'
 )

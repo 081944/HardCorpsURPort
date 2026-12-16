@@ -1,6 +1,6 @@
 # Run only after an explicit request to generate an APK.
 param(
-    [string]$NativeBuildDir = 'E:/HardCorpsURPort_build/native',
+    [string]$NativeBuildDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/native'),
     [string]$JavaHome = 'C:/Program Files/Android/Android Studio/jbr'
 )
 $ErrorActionPreference = 'Stop'
