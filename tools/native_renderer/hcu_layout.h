@@ -42,20 +42,22 @@ native::Renderer::Layout Layout(const native::DrawCall& d,uint32_t stride) {
     }
     if(format!=VK_FORMAT_UNDEFINED) out.attributes.push_back({loc,0,format,offset});
   }
-  // These scene programs normalize NORMAL0 only for TEXCOORD6. Meshes
-  // without normals still use them (including the shadow-receiving pair).
-  // Don't infer a normal from position or read the next vertex as a normal.
-  const bool sceneVS = d.vs == 0x58346269C747F574ull || d.vs == 0x3793E729CF30D987ull ||
-                       d.vs == 0x4D2E0142FEC8BFB3ull || d.vs == 0x2597B57605B0DB51ull;
+  // D3D9 supplies default values for shader inputs omitted from the active
+  // vertex declaration (e.g. untextured 28-byte PNC meshes without TEXCOORD0,
+  // 24-byte PCT meshes without NORMAL0, and 12/16-byte point draws).
+  // vk_renderer.h trims unused attributes against the VS input list.
   auto has = [&](uint32_t location) {
     return std::any_of(out.attributes.begin(), out.attributes.end(),
                        [=](const auto& a) { return a.location == location; });
   };
-  if (sceneVS && has(0) && !has(5))
-    out.attributes.push_back({5, 1, VK_FORMAT_R32G32B32_SFLOAT, 0});
-  // Point markers in the scene and shadow passes carry XYZ and color only.
-  if (d.primitive == 1 && stride == 16 && has(0) && has(12) && !has(8))
-    out.attributes.push_back({8, 1, VK_FORMAT_R32G32_SFLOAT, 0});
+  if (has(0)) {
+    if (!has(5))
+      out.attributes.push_back({5, 1, VK_FORMAT_R32G32B32_SFLOAT, 0});
+    if (!has(8))
+      out.attributes.push_back({8, 1, VK_FORMAT_R32G32_SFLOAT, 0});
+    if (!has(12))
+      out.attributes.push_back({12, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16});
+  }
   return out;
 }
 }

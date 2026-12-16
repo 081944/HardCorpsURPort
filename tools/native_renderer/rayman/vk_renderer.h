@@ -258,7 +258,10 @@ class Renderer {
     constants_.used = vertices_.used = indices_.used = staging_.used = 0;
     // Binding 1 has stride zero. Keep one valid unit normal at offset 0 of
     // each frame's vertex arena, outside the space used for mesh uploads.
-    constexpr float fallback[] = {0.f, 0.f, 1.f, 0.f};
+    // Constant zero-stride fallback attributes at binding 1:
+    // offset 0  -> (0, 0, 1, 0): default unit NORMAL0 (0,0,1) and zero TEXCOORD0 (0,0)
+    // offset 16 -> (1, 1, 1, 1): default opaque white COLOR0 (D3D9 default)
+    constexpr float fallback[] = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f};
     std::memcpy(vertices_.map, fallback, sizeof(fallback));
     vertices_.used = sizeof(fallback);
     ++frame_;
