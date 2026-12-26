@@ -1,6 +1,11 @@
 #include "native_backend.h"
 #include "hcu_paths.h"
 #include "tools/native_renderer/hcu_layout.h"
+
+namespace hcu::driver {
+void* GetVulkanInstanceProcAddr();
+bool IsTurnipActive();
+}
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <SDL3/SDL.h>
@@ -132,7 +137,11 @@ void Initialize(rex::memory::Memory* memory) {
   ANativeWindow* initWindow = AcquirePendingWindow();
   if (!initWindow) initWindow = FallbackSdlWindow();
   surfaceFactoryWindow = initWindow;
-  if(!candidate->Init(nullptr,{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME},MakeSurface,width,height)) {
+  auto* loader = reinterpret_cast<PFN_vkGetInstanceProcAddr>(hcu::driver::GetVulkanInstanceProcAddr());
+  if (loader) {
+    REXLOG_INFO("HCU native Vulkan: using custom Turnip loader ({})", reinterpret_cast<const void*>(loader));
+  }
+  if(!candidate->Init(loader,{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME},MakeSurface,width,height)) {
     surfaceFactoryWindow = nullptr;
     if (initWindow) ANativeWindow_release(initWindow);
     REXLOG_ERROR("HCU native Vulkan initialization failed: {}",candidate->error());return;

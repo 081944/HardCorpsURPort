@@ -109,6 +109,10 @@ final class PauseMenuView extends FrameLayout {
             nativeSetSpriteSmoothing(enabled);
             prefs.edit().putBoolean(SMOOTH_SPRITES, enabled).apply();
         });
+        boolean useTurnip = prefs.getBoolean("use_turnip", true);
+        addToggle(panel, "Turnip 驱动", "使用内置 Turnip v27-R4，重启生效", useTurnip, enabled -> {
+            prefs.edit().putBoolean("use_turnip", enabled).apply();
+        });
         addToggle(panel, "ABXY 布局", "开启后 A↔B、X↔Y 互换（任天堂布局）", nintendo,
                 listener::onAbxySwapChanged);
         addToggle(panel, "震动反馈", "将游戏震动信号接入机身马达", vibrationEnabled,

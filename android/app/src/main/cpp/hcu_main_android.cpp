@@ -122,8 +122,13 @@ extern "C" SDLMAIN_DECLSPEC int SDLCALL SDL_main(int argc, char* argv[]) {
     rex::thread::AndroidInitialize();
     rex::filesystem::AndroidInitialize();
     hcu::affinity::PinProcessToMiddleCores();
-    if (hcu::driver::GetDriverConfig().use_turnip && !hcu::driver::InitializeDriver()) {
-      throw std::runtime_error("Selected Turnip driver could not be loaded");
+    if (hcu::driver::GetDriverConfig().use_turnip) {
+      if (hcu::driver::InitializeDriver()) {
+        hcu::driver::LogTextureCompressionSupport();
+      } else {
+        __android_log_print(ANDROID_LOG_WARN, "HcuMain",
+                            "Turnip driver failed to load; falling back to system Vulkan");
+      }
     }
     auto remaining = rex::cvar::Init(argc, argv);
     for (auto [name, value] : std::initializer_list<std::pair<const char*, const char*>>{

@@ -30,6 +30,9 @@ import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import org.libsdl.app.SDLActivity;
 
 public class MainActivity extends SDLActivity {
@@ -53,6 +56,9 @@ public class MainActivity extends SDLActivity {
     private static final String KEY_NINTENDO = "nintendo_abxy";
     private static final String KEY_VIBRATION = "vibration_enabled";
     private static final String KEY_SECOND_SCREEN = "second_screen";
+    private static final String KEY_USE_TURNIP = "use_turnip";
+    private static final String TURNIP_ASSET_DIR = "turnip-27-r4";
+    private static final String TURNIP_LIB_NAME = "libvulkan_freedreno.so";
 
     private SharedPreferences prefs;
     private boolean fpsVisible;
@@ -151,9 +157,8 @@ public class MainActivity extends SDLActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        // System Vulkan is the only validated backend on Thor; the bundled
-        // Turnip still presents black frames, so it is no longer selectable.
-        nativeSetDriverConfig(null, null, getApplicationInfo().nativeLibraryDir, false, true);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        configureVulkanDriver(prefs.getBoolean(KEY_USE_TURNIP, true));
         if (mSurface != null) {
             SurfaceHolder holder = mSurface.getHolder();
             holder.addCallback(new SurfaceHolder.Callback() {
@@ -171,7 +176,6 @@ public class MainActivity extends SDLActivity {
             if (initial != null && initial.isValid()) nativeSetSurface(initial);
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         fpsVisible = prefs.getBoolean(KEY_FPS, true);
         nintendoAbxy = prefs.getBoolean(KEY_NINTENDO, false);
         vibrationEnabled = prefs.getBoolean(KEY_VIBRATION, true);
@@ -190,6 +194,48 @@ public class MainActivity extends SDLActivity {
         secondScreen.setInputLayout(nintendoAbxy);
         requestGameAudioFocus();
         diagnostics.postDelayed(samplePresentation, 5000);
+    }
+
+    private void configureVulkanDriver(boolean useTurnip) {
+        String hooksDir = getApplicationInfo().nativeLibraryDir;
+        if (!useTurnip) {
+            nativeSetDriverConfig(null, null, hooksDir, false, true);
+            return;
+        }
+        try {
+            File driverDir = new File(getFilesDir(), "drivers/" + TURNIP_ASSET_DIR);
+            if (!driverDir.exists() && !driverDir.mkdirs()) {
+                throw new IllegalStateException("Cannot create driver dir: " + driverDir);
+            }
+            File outLib = new File(driverDir, TURNIP_LIB_NAME);
+            String assetPath = TURNIP_ASSET_DIR + "/" + TURNIP_LIB_NAME;
+            long expectedSize = -1;
+            try (android.content.res.AssetFileDescriptor afd = getAssets().openFd(assetPath)) {
+                expectedSize = afd.getLength();
+            } catch (Exception ignored) {
+                // Compressed asset: fall back to extracting if missing.
+            }
+            if (!outLib.exists() || (expectedSize > 0 && outLib.length() != expectedSize)) {
+                File tmp = new File(driverDir, TURNIP_LIB_NAME + ".tmp");
+                try (InputStream in = getAssets().open(assetPath);
+                     FileOutputStream out = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                if (outLib.exists() && !outLib.delete()) {
+                    throw new IllegalStateException("Cannot replace old driver: " + outLib);
+                }
+                if (!tmp.renameTo(outLib)) {
+                    throw new IllegalStateException("Cannot move extracted driver into place: " + outLib);
+                }
+            }
+            nativeSetDriverConfig(driverDir.getAbsolutePath(), TURNIP_LIB_NAME, hooksDir, true, true);
+            Log.i("HcuDriver", "Configured Turnip driver: " + outLib.getAbsolutePath());
+        } catch (Exception e) {
+            Log.e("HcuDriver", "Failed to extract Turnip driver; falling back to system Vulkan", e);
+            nativeSetDriverConfig(null, null, hooksDir, false, true);
+        }
     }
 
     private void createPerformancePanel() {

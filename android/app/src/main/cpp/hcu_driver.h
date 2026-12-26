@@ -16,6 +16,7 @@ void SetDriverConfig(const DriverConfig& config);
 const DriverConfig& GetDriverConfig();
 bool InitializeDriver();
 bool IsTurnipActive();
+void* GetVulkanInstanceProcAddr();
 void ShutdownDriver();
 void LogTextureCompressionSupport();
 

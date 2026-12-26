@@ -274,6 +274,12 @@ bool IsTurnipActive() {
   return g_adrenotools_vulkan_handle != nullptr;
 }
 
+void* GetVulkanInstanceProcAddr() {
+  std::lock_guard<std::mutex> lock(g_driver_mutex);
+  if (!g_adrenotools_vulkan_handle) return nullptr;
+  return dlsym(g_adrenotools_vulkan_handle, "vkGetInstanceProcAddr");
+}
+
 void ShutdownDriver() {
 #ifndef HCU_RENUT
   std::lock_guard<std::mutex> lock(g_driver_mutex);
@@ -382,6 +388,7 @@ void SetDriverConfig(const DriverConfig&) {}
 const DriverConfig& GetDriverConfig() { static DriverConfig cfg; return cfg; }
 bool InitializeDriver() { return false; }
 bool IsTurnipActive() { return false; }
+void* GetVulkanInstanceProcAddr() { return nullptr; }
 void ShutdownDriver() {}
 void LogTextureCompressionSupport() {}
 }  // namespace hcu::driver
