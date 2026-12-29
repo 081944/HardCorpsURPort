@@ -2,7 +2,7 @@ plugins { id("com.android.application") }
 layout.buildDirectory.set(file("../../build/gradle/app"))
 android {
     namespace = "com.hcu.port"
-    compileSdk = 34
+    compileSdk = 36
     ndkVersion = "29.0.14206865"
     defaultConfig {
         applicationId = "com.hcu.port"
